@@ -120,6 +120,11 @@ impl Session {
 
     async fn run(&mut self, spec: Spec, cmds: &mut UnboundedReceiver<TunnelCmd>) -> Result<()> {
         self.set(TunnelState::Connecting, "Signing in");
+        // Anyone on the machine can reach the pipe; these become arguments of
+        // a LocalSystem process.
+        if !molehill_core::ocauth::PROTOCOLS.contains(&spec.protocol.as_str()) {
+            bail!("Unsupported OpenConnect protocol “{}”", spec.protocol);
+        }
         let dir = components::openconnect_dir().ok_or_else(|| anyhow!("OpenConnect is not installed. Install it from Components."))?;
         let auth = match spec.auth.clone() {
             Some(auth) => *auth,
@@ -128,6 +133,8 @@ impl Session {
                 None => return Ok(()), // cancelled by the user
             },
         };
+        // Also for the helper's own result: it echoes what the server sent.
+        auth.validate().map_err(|e| anyhow!("Refusing the sign-in result: {e}"))?;
         self.tunnel(&spec, &dir, auth, cmds).await
     }
 
@@ -266,7 +273,8 @@ impl Session {
         if let Some(r) = &auth.resolve {
             cmd.arg(format!("--resolve={r}"));
         }
-        cmd.arg(&auth.connect_url);
+        // The server is the only positional argument; nothing after `--` is an option.
+        cmd.arg("--").arg(&auth.connect_url);
         let mut child = cmd
             .current_dir(dir)
             .creation_flags(CREATE_NO_WINDOW)
