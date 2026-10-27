@@ -6,8 +6,10 @@
 //! 1. [`import`] (runs as the user) inlines every file a config references,
 //!    so the result is one self-contained text that never points at the disk.
 //! 2. [`sanitize`] (runs in the service, and in the app for early feedback)
-//!    rejects anything that executes programs, loads libraries, writes files,
-//!    or still references a path.
+//!    accepts only the client options on a known allowlist, refuses anything
+//!    that still references a path, inspects `<connection>` blocks with the
+//!    same rules, and writes every accepted line back out from its parsed
+//!    tokens, so openvpn.exe reads exactly what was checked.
 
 use std::path::Path;
 
@@ -20,22 +22,56 @@ const INLINE_TEXT: &[&str] = &[
     "crl-verify", "http-proxy-user-pass",
 ];
 
-/// Directives refused outright: they run programs, load code, write files, or
-/// take over the management interface the service relies on.
-const BLOCKED: &[&str] = &[
-    "plugin", "up", "down", "route-up", "route-pre-down", "ipchange", "tls-verify", "learn-address",
-    "client-connect", "client-disconnect", "auth-user-pass-verify", "management", "management-client",
-    "management-hold", "management-query-passwords", "management-query-proxy", "management-query-remote",
-    "management-external-key", "management-external-cert", "management-client-auth", "management-up-down",
-    "management-forget-disconnect", "management-signal", "management-log-cache", "log", "log-append",
-    "status", "writepid", "cd", "chroot", "daemon", "config", "replay-persist", "tmp-dir", "service",
-    "engine", "providers", "pkcs11-providers", "capath", "iproute", "tls-export-cert", "auth-gen-token-secret",
-    "ifconfig-pool-persist", "client-config-dir", "ccd-exclusive", "user", "group", "win-sys",
-    "tls-crypt-v2-verify", "x509-track",
+/// Client options a profile may use. Anything not here is refused rather than
+/// passed to openvpn.exe as SYSTEM: an option a newer OpenVPN adds, a
+/// server-only option, or one that runs a program, loads code, writes or reads
+/// a file, or drives the certificate store (cryptoapicert, pkcs11, genkey, the
+/// script hooks, log/status/writepid, management*, …) is simply absent, so it
+/// never reaches the engine. The inline-content directives ([`INLINE_TEXT`] and
+/// `pkcs12`), `auth-user-pass`/`askpass`, `http-proxy` and `socks-proxy` are
+/// handled separately in [`sanitize`].
+const ALLOWED: &[&str] = &[
+    // Mode and device
+    "client", "pull", "tls-client", "dev", "dev-type", "dev-node", "windows-driver", "disable-dco",
+    // Transport and connection
+    "proto", "remote", "remote-random", "remote-random-hostname", "port", "rport", "lport", "local",
+    "nobind", "bind", "float", "explicit-exit-notify", "http-proxy", "http-proxy-option", "socks-proxy",
+    // Timers and keepalive
+    "resolv-retry", "connect-retry", "connect-retry-max", "connect-timeout", "server-poll-timeout",
+    "hand-window", "tran-window", "ping", "ping-exit", "ping-restart", "ping-timer-rem", "keepalive",
+    "inactive",
+    // MTU and buffers
+    "tun-mtu", "tun-mtu-extra", "tun-mtu-max", "link-mtu", "mssfix", "fragment", "mtu-disc", "mtu-test",
+    "sndbuf", "rcvbuf", "txqueuelen", "tcp-queue-limit",
+    // Persistence
+    "persist-key", "persist-tun", "persist-remote-ip", "persist-local-ip",
+    // Crypto and TLS (no file arguments)
+    "cipher", "data-ciphers", "data-ciphers-fallback", "ncp-ciphers", "ncp-disable", "auth", "keysize",
+    "tls-cipher", "tls-ciphersuites", "tls-version-min", "tls-version-max", "tls-groups",
+    "tls-cert-profile", "ecdh-curve", "prng", "replay-window", "tls-timeout", "reneg-sec", "reneg-bytes",
+    "reneg-pkts", "key-direction", "static-challenge", "remote-cert-tls", "remote-cert-ku",
+    "remote-cert-eku", "verify-x509-name", "x509-username-field", "ns-cert-type",
+    // Routing (OpenVPN applies these itself; the script hooks are not here)
+    "route", "route-gateway", "route-metric", "route-delay", "route-nopull", "route-noexec",
+    "redirect-gateway", "redirect-private", "pull-filter", "allow-pull-fqdn", "allow-recursive-routing",
+    "ifconfig", "ifconfig-ipv6", "ifconfig-nowarn", "topology", "route-method", "route-ipv6", "tun-ipv6",
+    // Windows DNS and adapter
+    "dhcp-option", "dhcp-renew", "dhcp-release", "register-dns", "block-outside-dns", "tap-sleep",
+    "ip-win32",
+    // Compression
+    "comp-lzo", "compress", "allow-compression", "comp-noadapt",
+    // Verbosity and misc (no side effects)
+    "verb", "mute", "mute-replay-warnings", "suppress-timestamps", "nice", "fast-io", "push-peer-info",
 ];
 
 /// Directives we drop silently because the service sets them itself.
 const STRIPPED: &[&str] = &["script-security", "auth-retry", "auth-nocache"];
+
+/// `<tag>...</tag>` blocks whose contents are opaque data (a certificate, a
+/// key, a base64 PKCS#12), not directives, so they pass through untouched.
+fn is_opaque_tag(tag: &str) -> bool {
+    INLINE_TEXT.contains(&tag) || tag == "pkcs12"
+}
 
 fn tokens(line: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -71,28 +107,75 @@ fn tokens(line: &str) -> Vec<String> {
     out
 }
 
+/// Re-emits a directive from its parsed tokens, so the engine reads exactly the
+/// name and arguments [`sanitize`] checked, whatever quoting the input used.
+fn render(name: &str, args: &[String]) -> String {
+    let mut s = String::from(name);
+    for a in args {
+        s.push(' ');
+        s.push_str(&quote_arg(a));
+    }
+    s
+}
+
+fn quote_arg(a: &str) -> String {
+    let needs = a.is_empty() || a.chars().any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '#' | ';'));
+    if !needs {
+        return a.to_string();
+    }
+    let mut q = String::with_capacity(a.len() + 2);
+    q.push('"');
+    for c in a.chars() {
+        if c == '"' || c == '\\' {
+            q.push('\\');
+        }
+        q.push(c);
+    }
+    q.push('"');
+    q
+}
+
 fn is_comment(line: &str) -> bool {
     let t = line.trim_start();
     t.is_empty() || t.starts_with('#') || t.starts_with(';')
 }
 
-/// Walks a config, calling `f` for each directive line outside inline blocks.
-/// `f` returns the replacement text for that line (or `None` to keep it).
+/// Walks a config, calling `f` for each directive line outside opaque inline
+/// blocks. Directive lines inside a `<connection>` block are handled too,
+/// because OpenVPN parses them. `f` returns the replacement text for a line (or
+/// `None` to keep it). An inline block with an unknown tag is an error.
 fn rewrite(text: &str, mut f: impl FnMut(&str, &[String]) -> Result<Option<String>>) -> Result<String> {
     let mut out = String::with_capacity(text.len());
-    let mut block: Option<String> = None;
+    let mut opaque: Option<String> = None;
+    let mut in_connection = false;
     for line in text.lines() {
         let trimmed = line.trim();
-        if let Some(tag) = &block {
+        if let Some(tag) = &opaque {
+            out.push_str(line);
+            out.push('\n');
             if trimmed.eq_ignore_ascii_case(&format!("</{tag}>")) {
-                block = None;
+                opaque = None;
             }
+            continue;
+        }
+        if in_connection && trimmed.eq_ignore_ascii_case("</connection>") {
+            in_connection = false;
             out.push_str(line);
             out.push('\n');
             continue;
         }
         if trimmed.starts_with('<') && trimmed.ends_with('>') && !trimmed.starts_with("</") {
-            block = Some(trimmed[1..trimmed.len() - 1].to_ascii_lowercase());
+            let tag = trimmed[1..trimmed.len() - 1].to_ascii_lowercase();
+            if tag == "connection" {
+                if in_connection {
+                    bail!("nested <connection> block");
+                }
+                in_connection = true;
+            } else if is_opaque_tag(&tag) {
+                opaque = Some(tag);
+            } else {
+                bail!("unknown inline block <{tag}>");
+            }
             out.push_str(line);
             out.push('\n');
             continue;
@@ -103,6 +186,9 @@ fn rewrite(text: &str, mut f: impl FnMut(&str, &[String]) -> Result<Option<Strin
             continue;
         }
         let toks = tokens(trimmed);
+        if toks.is_empty() {
+            bail!("could not parse the line `{trimmed}`");
+        }
         let name = toks[0].trim_start_matches("--").to_ascii_lowercase();
         match f(&name, &toks[1..])? {
             Some(replacement) => out.push_str(&replacement),
@@ -110,8 +196,11 @@ fn rewrite(text: &str, mut f: impl FnMut(&str, &[String]) -> Result<Option<Strin
         }
         out.push('\n');
     }
-    if let Some(tag) = block {
+    if let Some(tag) = opaque {
         bail!("inline block <{tag}> is never closed");
+    }
+    if in_connection {
+        bail!("inline block <connection> is never closed");
     }
     Ok(out)
 }
@@ -162,29 +251,43 @@ pub fn import(path: &Path) -> Result<String> {
 pub fn sanitize(text: &str) -> Result<String, Vec<String>> {
     let mut problems = Vec::new();
     let result = rewrite(text, |name, args| {
-        if BLOCKED.contains(&name) {
-            problems.push(format!("`{name}` is not allowed (runs programs or writes files as SYSTEM)"));
+        // A clean option token; this catches an embedded NUL, a backslash
+        // parsed as the directive name, and other tokenizer divergences.
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+            problems.push(format!("`{}` is not a valid option name", name.escape_default()));
+            return Ok(Some("# removed by Molehill: invalid option".to_string()));
+        }
+        if args.iter().any(|a| a.contains('\0')) {
+            problems.push(format!("`{name}` has an embedded NUL"));
             return Ok(Some(format!("# removed by Molehill: {name}")));
         }
         if STRIPPED.contains(&name) {
             return Ok(Some(format!("# set by Molehill: {name}")));
         }
-        let first = args.first();
-        if (INLINE_TEXT.contains(&name) || name == "pkcs12")
-            && first.is_some()
-            && !is_inline_arg(first)
-            && !(name == "dh" && first.unwrap() == "none")
-        {
-            problems.push(format!("`{name}` points at a file; re-import the profile so it gets inlined"));
+        // Inline-content directives: only the `[inline]` marker (or `dh none`)
+        // is allowed; a file path must be re-imported first.
+        if INLINE_TEXT.contains(&name) || name == "pkcs12" {
+            let first = args.first();
+            if !(name == "dh" && first.map(String::as_str) == Some("none")) && !is_inline_arg(first) {
+                problems.push(format!("`{name}` points at a file; re-import the profile so it gets inlined"));
+            }
+            return Ok(Some(render(name, args)));
         }
-        // Credentials come from the management interface, never from files.
-        if matches!(name, "auth-user-pass" | "askpass") && !args.is_empty() {
+        // Credentials come from the management interface, never from a file.
+        if matches!(name, "auth-user-pass" | "askpass") {
             return Ok(Some(name.to_string()));
         }
         if name == "http-proxy" && args.len() > 2 && !matches!(args[2].as_str(), "auto" | "auto-nct" | "none") {
             problems.push("`http-proxy` with a credentials file is not supported".into());
         }
-        Ok(None)
+        if name == "socks-proxy" && args.len() > 2 {
+            problems.push("`socks-proxy` with a credentials file is not supported".into());
+        }
+        if !ALLOWED.contains(&name) {
+            problems.push(format!("`{name}` is not an allowed client option"));
+            return Ok(Some(format!("# removed by Molehill: {name}")));
+        }
+        Ok(Some(render(name, args)))
     });
     match result {
         Ok(text) if problems.is_empty() => Ok(text),
@@ -245,5 +348,50 @@ mod tests {
         assert!(sanitize(&out).is_ok());
         assert_eq!(remotes(&out), vec!["a.example:443"]);
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn allows_known_client_options_and_canonicalises() {
+        // A quoted argument is re-emitted without the quotes, so the engine
+        // reads the exact token that was checked (defeats #2, the tokenizer
+        // differential).
+        let out = sanitize("client\ndev tun\nproto udp\nremote vpn.example.com 1194\ncipher \"AES-256-GCM\"\nverb 3\n").unwrap();
+        assert!(out.contains("cipher AES-256-GCM"));
+        assert!(out.contains("remote vpn.example.com 1194"));
+    }
+
+    #[test]
+    fn rejects_unknown_and_dangerous_options() {
+        // #15 cryptoapicert, #4 genkey, plus server-only and newer options.
+        for bad in ["cryptoapicert \"SUBJ:Foo\"\n", "genkey secret.key\n", "setenv FOO bar\n", "pkcs11-id x\n", "ignore-unknown-option up\n"] {
+            assert!(sanitize(bad).is_err(), "{bad:?}");
+        }
+        assert!(sanitize("cryptoapicert \"SUBJ:Foo\"\n").unwrap_err().iter().any(|p| p.contains("cryptoapicert")));
+    }
+
+    #[test]
+    fn socks_and_http_proxy_credential_files_rejected() {
+        // #4: the third argument names a file the engine would read as SYSTEM.
+        assert!(sanitize("socks-proxy p.example 1080\n").is_ok());
+        assert!(sanitize("socks-proxy p.example 1080 auth.txt\n").is_err());
+        assert!(sanitize("http-proxy p.example 8080 auto\n").is_ok());
+        assert!(sanitize("http-proxy p.example 8080 creds.txt\n").is_err());
+    }
+
+    #[test]
+    fn connection_blocks_are_inspected() {
+        // #3: directives inside <connection> get the same allowlist.
+        assert!(sanitize("client\n<connection>\nremote a.example 443\n</connection>\n").is_ok());
+        assert!(sanitize("client\n<connection>\nup evil.bat\n</connection>\n").is_err());
+    }
+
+    #[test]
+    fn rejects_tokenizer_tricks() {
+        // #2: a leading backslash makes the directive name `\`, not an option.
+        assert!(sanitize("\\ up evil\n").is_err());
+        // An embedded NUL in an argument.
+        assert!(sanitize("remote host\0evil 443\n").is_err());
+        // An unknown inline-block tag is refused rather than passed through.
+        assert!(sanitize("<script>\nx\n</script>\n").is_err());
     }
 }
