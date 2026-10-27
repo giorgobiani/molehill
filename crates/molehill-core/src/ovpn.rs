@@ -60,6 +60,8 @@ const ALLOWED: &[&str] = &[
     "ip-win32",
     // Compression
     "comp-lzo", "compress", "allow-compression", "comp-noadapt",
+    // OpenVPN 2.6 client options
+    "dns", "block-ipv6", "peer-fingerprint", "key-method",
     // Verbosity and misc (no side effects)
     "verb", "mute", "mute-replay-warnings", "suppress-timestamps", "nice", "fast-io", "push-peer-info",
 ];
@@ -68,9 +70,31 @@ const ALLOWED: &[&str] = &[
 const STRIPPED: &[&str] = &["script-security", "auth-retry", "auth-nocache"];
 
 /// `<tag>...</tag>` blocks whose contents are opaque data (a certificate, a
-/// key, a base64 PKCS#12), not directives, so they pass through untouched.
+/// key, a base64 PKCS#12, certificate fingerprints), not directives, so they
+/// pass through untouched.
 fn is_opaque_tag(tag: &str) -> bool {
-    INLINE_TEXT.contains(&tag) || tag == "pkcs12"
+    INLINE_TEXT.contains(&tag) || matches!(tag, "pkcs12" | "peer-fingerprint")
+}
+
+/// `setenv NAME value` only sets a variable for scripts, and none run
+/// (`--script-security 1`). Access Server profiles rely on it
+/// (`FORWARD_COMPATIBLE`, `PUSH_PEER_INFO`, …). `setenv opt <option …>` is
+/// different: OpenVPN applies that option, so it must pass the allowlist.
+fn setenv_problem(args: &[String]) -> Option<String> {
+    let Some(var) = args.first() else { return Some("`setenv` needs a variable name".into()) };
+    if var.eq_ignore_ascii_case("opt") {
+        let option = args.get(1).map(|o| o.trim_start_matches("--").to_ascii_lowercase()).unwrap_or_default();
+        // The proxy options are excluded: their credentials-file check runs
+        // only on top-level lines.
+        if !ALLOWED.contains(&option.as_str()) || matches!(option.as_str(), "http-proxy" | "socks-proxy") {
+            return Some(format!("`setenv opt {option}` is not an allowed client option"));
+        }
+        return None;
+    }
+    if !var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return Some(format!("`setenv {}` is not a valid variable name", var.escape_default()));
+    }
+    None
 }
 
 fn tokens(line: &str) -> Vec<String> {
@@ -268,8 +292,15 @@ pub fn sanitize(text: &str) -> Result<String, Vec<String>> {
         // is allowed; a file path must be re-imported first.
         if INLINE_TEXT.contains(&name) || name == "pkcs12" {
             let first = args.first();
-            if !(name == "dh" && first.map(String::as_str) == Some("none")) && !is_inline_arg(first) {
+            if first.is_some() && !(name == "dh" && first.map(String::as_str) == Some("none")) && !is_inline_arg(first) {
                 problems.push(format!("`{name}` points at a file; re-import the profile so it gets inlined"));
+            }
+            return Ok(Some(render(name, args)));
+        }
+        if name == "setenv" {
+            if let Some(p) = setenv_problem(args) {
+                problems.push(p);
+                return Ok(Some("# removed by Molehill: setenv".to_string()));
             }
             return Ok(Some(render(name, args)));
         }
@@ -363,7 +394,7 @@ mod tests {
     #[test]
     fn rejects_unknown_and_dangerous_options() {
         // #15 cryptoapicert, #4 genkey, plus server-only and newer options.
-        for bad in ["cryptoapicert \"SUBJ:Foo\"\n", "genkey secret.key\n", "setenv FOO bar\n", "pkcs11-id x\n", "ignore-unknown-option up\n"] {
+        for bad in ["cryptoapicert \"SUBJ:Foo\"\n", "genkey secret.key\n", "pkcs11-id x\n", "ignore-unknown-option up\n"] {
             assert!(sanitize(bad).is_err(), "{bad:?}");
         }
         assert!(sanitize("cryptoapicert \"SUBJ:Foo\"\n").unwrap_err().iter().any(|p| p.contains("cryptoapicert")));
@@ -383,6 +414,36 @@ mod tests {
         // #3: directives inside <connection> get the same allowlist.
         assert!(sanitize("client\n<connection>\nremote a.example 443\n</connection>\n").is_ok());
         assert!(sanitize("client\n<connection>\nup evil.bat\n</connection>\n").is_err());
+    }
+
+    #[test]
+    fn access_server_profiles_still_pass() {
+        // The shape OpenVPN Access Server hands out, incl. its setenv lines
+        // and OpenVPN 2.6 options.
+        let cfg = "setenv FORWARD_COMPATIBLE 1\nclient\nserver-poll-timeout 4\nnobind\n\
+                   remote vpn.example.com 1194 udp\ndev tun\ndev-type tun\nremote-cert-tls server\n\
+                   tls-version-min 1.2\nreneg-sec 604800\nverb 3\nauth-user-pass\n\
+                   setenv PUSH_PEER_INFO\nsetenv opt block-outside-dns\nblock-ipv6\n\
+                   dns search-domains example.com\nkey-method 2\n\
+                   <ca>\nX\n</ca>\n<peer-fingerprint>\nAB:CD\n</peer-fingerprint>\n<tls-crypt>\nK\n</tls-crypt>\n";
+        let out = sanitize(cfg).unwrap();
+        assert!(out.contains("setenv FORWARD_COMPATIBLE 1"));
+        assert!(out.contains("setenv opt block-outside-dns"));
+    }
+
+    #[test]
+    fn setenv_opt_cannot_smuggle_options() {
+        // `setenv opt X` applies X, so X must pass the allowlist too.
+        for bad in ["setenv opt up evil.bat\n", "setenv opt cryptoapicert x\n", "setenv opt socks-proxy p 1080 auth.txt\n", "setenv opt\n", "setenv\n", "setenv \"A B\" 1\n"] {
+            assert!(sanitize(bad).is_err(), "{bad:?}");
+        }
+        assert!(sanitize("setenv UV_ID abc\n").is_ok());
+    }
+
+    #[test]
+    fn inline_directive_without_argument_is_not_a_file_reference() {
+        // Unchanged from before: only a file argument is a problem.
+        assert!(sanitize("tls-auth\n<tls-auth>\nK\n</tls-auth>\n").is_ok());
     }
 
     #[test]
