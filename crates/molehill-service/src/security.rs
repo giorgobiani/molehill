@@ -21,8 +21,11 @@ use windows::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     GetFileInformationByHandle, OPEN_EXISTING, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
 };
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-use windows::core::{BOOL, HSTRING, PCWSTR, w};
+use windows::Win32::System::Pipes::ImpersonateNamedPipeClient;
+use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken};
+use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+use windows::Win32::Security::{GetTokenInformation, RevertToSelf, TOKEN_QUERY, TOKEN_USER, TokenUser};
+use windows::core::{BOOL, HSTRING, PCWSTR, PWSTR, w};
 
 /// SYSTEM and Administrators: full control. Interactive (logged-on) users:
 /// read/write, which is what talking to the service needs. Nobody else.
@@ -86,6 +89,44 @@ pub fn engine_env(openconnect_dir: &Path) -> [(&'static str, std::ffi::OsString)
 /// Creates `dir` and restricts it to SYSTEM and Administrators. Used for the
 /// generated configs, management passwords and downloaded installers.
 ///
+/// The SID string (e.g. `S-1-5-21-…`) of the user on the other end of a
+/// connected named pipe, so the service can tell whose tunnel is whose.
+///
+/// `handle` is the raw pipe handle as `isize`. **Run this on a dedicated
+/// thread** (`spawn_blocking`): it impersonates the client on the current
+/// thread for the duration, and on an async worker that would briefly change
+/// the identity of any other task sharing the thread.
+pub fn pipe_client_sid(handle: isize) -> Result<String> {
+    let pipe = HANDLE(handle as *mut c_void);
+    unsafe { ImpersonateNamedPipeClient(pipe) }.context("impersonating the pipe client")?;
+    let result = client_sid_impersonated();
+    let _ = unsafe { RevertToSelf() };
+    result
+}
+
+fn client_sid_impersonated() -> Result<String> {
+    let mut token = HANDLE::default();
+    unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut token) }.context("opening the client token")?;
+    let token = Handle(token);
+    let mut len = 0u32;
+    // First call sizes the buffer; it fails with ERROR_INSUFFICIENT_BUFFER.
+    let _ = unsafe { GetTokenInformation(token.0, TokenUser, None, 0, &mut len) };
+    if len == 0 {
+        bail!("could not size the client token");
+    }
+    let mut buf = vec![0u8; len as usize];
+    unsafe { GetTokenInformation(token.0, TokenUser, Some(buf.as_mut_ptr().cast()), len, &mut len) }
+        .context("reading the client user")?;
+    let user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
+    let mut raw = PWSTR::null();
+    unsafe { ConvertSidToStringSidW(user.User.Sid, &mut raw) }.context("formatting the client SID")?;
+    let sid = unsafe { raw.to_string() }.context("the client SID is not valid text")?;
+    if !raw.is_null() {
+        unsafe { LocalFree(Some(HLOCAL(raw.0 as _))) };
+    }
+    Ok(sid)
+}
+
 /// `%ProgramData%` lets ordinary users create folders, so a user could create
 /// ours before the service first runs. They would then own it, and an owner
 /// can always rewrite the permissions; or they could plant a junction, so that
