@@ -38,10 +38,10 @@ pub fn start(on_event: impl Fn(ClientEvent) + Send + 'static) -> Client {
                 let mut online = None;
                 loop {
                     // Open with identification-only QoS, then refuse to talk
-                    // to anything but the SYSTEM service: a pipe a standard
-                    // user stood up to phish credentials is not SYSTEM-owned.
+                    // to anything but the service: a pipe a standard user
+                    // stood up to phish credentials is owned by that user.
                     let pipe = match ClientOptions::new().security_qos_flags(pipeguard::QOS_FLAGS).open(ipc::PIPE_NAME) {
-                        Ok(p) if pipeguard::server_is_system(p.as_raw_handle()) => p,
+                        Ok(p) if pipeguard::server_is_trusted(p.as_raw_handle()) => p,
                         _ => {
                             if online != Some(false) {
                                 online = Some(false);

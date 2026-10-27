@@ -86,47 +86,59 @@ pub fn engine_env(openconnect_dir: &Path) -> [(&'static str, std::ffi::OsString)
     ]
 }
 
-/// Creates `dir` and restricts it to SYSTEM and Administrators. Used for the
-/// generated configs, management passwords and downloaded installers.
-///
 /// The SID string (e.g. `S-1-5-21-…`) of the user on the other end of a
 /// connected named pipe, so the service can tell whose tunnel is whose.
 ///
-/// `handle` is the raw pipe handle as `isize`. **Run this on a dedicated
-/// thread** (`spawn_blocking`): it impersonates the client on the current
-/// thread for the duration, and on an async worker that would briefly change
-/// the identity of any other task sharing the thread.
+/// Taken from the token Windows captured for the connection, by impersonating
+/// the client (identification level is enough). `handle` is the raw pipe
+/// handle as `isize`. **Run this on a dedicated thread** (`spawn_blocking`):
+/// impersonation changes the identity of the calling thread until it is
+/// reverted, which on an async worker would affect other tasks.
 pub fn pipe_client_sid(handle: isize) -> Result<String> {
-    let pipe = HANDLE(handle as *mut c_void);
-    unsafe { ImpersonateNamedPipeClient(pipe) }.context("impersonating the pipe client")?;
-    let result = client_sid_impersonated();
+    unsafe { ImpersonateNamedPipeClient(HANDLE(handle as *mut c_void)) }.context("impersonating the pipe client")?;
+    let result = (|| {
+        let mut token = HANDLE::default();
+        unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut token) }.context("opening the client token")?;
+        token_user_sid(&Handle(token))
+    })();
     let _ = unsafe { RevertToSelf() };
     result
 }
 
-fn client_sid_impersonated() -> Result<String> {
+/// The SID string of the user process `pid` runs as.
+#[cfg(test)]
+fn process_user_sid(pid: u32) -> Result<String> {
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    let process = Handle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }?);
     let mut token = HANDLE::default();
-    unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut token) }.context("opening the client token")?;
-    let token = Handle(token);
+    unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut token) }?;
+    token_user_sid(&Handle(token))
+}
+
+fn token_user_sid(token: &Handle) -> Result<String> {
     let mut len = 0u32;
     // First call sizes the buffer; it fails with ERROR_INSUFFICIENT_BUFFER.
     let _ = unsafe { GetTokenInformation(token.0, TokenUser, None, 0, &mut len) };
     if len == 0 {
         bail!("could not size the client token");
     }
-    let mut buf = vec![0u8; len as usize];
+    // u64 words, so the buffer is aligned for TOKEN_USER (it holds a pointer).
+    let mut buf = vec![0u64; (len as usize).div_ceil(8)];
     unsafe { GetTokenInformation(token.0, TokenUser, Some(buf.as_mut_ptr().cast()), len, &mut len) }
         .context("reading the client user")?;
     let user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
     let mut raw = PWSTR::null();
     unsafe { ConvertSidToStringSidW(user.User.Sid, &mut raw) }.context("formatting the client SID")?;
-    let sid = unsafe { raw.to_string() }.context("the client SID is not valid text")?;
+    let sid = unsafe { raw.to_string() }.context("the client SID is not valid text");
     if !raw.is_null() {
         unsafe { LocalFree(Some(HLOCAL(raw.0 as _))) };
     }
-    Ok(sid)
+    sid
 }
 
+/// Creates `dir` and restricts it to SYSTEM and Administrators. Used for the
+/// generated configs, management passwords and downloaded installers.
+///
 /// `%ProgramData%` lets ordinary users create folders, so a user could create
 /// ours before the service first runs. They would then own it, and an owner
 /// can always rewrite the permissions; or they could plant a junction, so that
@@ -318,6 +330,22 @@ mod tests {
         let ok = unsafe { GetSecurityInfo(handle.0, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, Some(&mut owner), None, None, None, Some(&mut sd)) }.is_ok();
         let _sd = Descriptor(sd);
         ok && unsafe { IsWellKnownSid(owner, WinLocalSystemSid) }.as_bool()
+    }
+
+    #[tokio::test]
+    async fn identifies_the_user_on_a_real_pipe() {
+        // A real pipe, connected and not yet read from: the state the service
+        // is in when it identifies a new client.
+        use std::os::windows::io::AsRawHandle;
+        use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
+        let name = format!(r"\\.\pipe\molehill-test-{}", std::process::id());
+        let server = ServerOptions::new().first_pipe_instance(true).create(&name).unwrap();
+        let _client = ClientOptions::new().security_qos_flags(0x0011_0000).open(&name).unwrap();
+        server.connect().await.unwrap();
+        let raw = server.as_raw_handle() as isize;
+        let sid = tokio::task::spawn_blocking(move || pipe_client_sid(raw)).await.unwrap().unwrap();
+        assert!(sid.starts_with("S-1-5-"), "{sid}");
+        assert_eq!(sid, process_user_sid(std::process::id()).unwrap());
     }
 
     #[test]

@@ -156,8 +156,9 @@ with full privileges.
    redacted from engine output.
 8. Each tunnel belongs to the user who started it. The service identifies the
    caller by their Windows SID, and sends a tunnel's events and accepts its
-   commands only for that user; the app, in turn, talks only to the SYSTEM
-   service, not another user posing as it.
+   commands only for that user; the app, in turn, talks only to a pipe the
+   service created (owned by SYSTEM or Administrators), not another user
+   posing as it.
 
 Known limits: GlobalProtect HIP reports are not sent yet; many gateways work
 without them.
