@@ -38,6 +38,11 @@ CloseApplications=yes
 Name: "autostart"; Description: "Start Molehill when I sign in to Windows"; GroupDescription: "Options:"
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Options:"; Flags: unchecked
 
+[Dirs]
+; Created here, by the elevated installer, so it is never a folder a standard
+; user made first. The service still resets owner and permissions at start.
+Name: "{commonappdata}\Molehill"
+
 [Files]
 Source: "{#Bin}\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Bin}\{#ServiceExe}"; DestDir: "{app}"; Flags: ignoreversion

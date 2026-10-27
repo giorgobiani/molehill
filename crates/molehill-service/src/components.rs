@@ -187,6 +187,7 @@ fn install_openvpn(progress: &impl Fn(&str)) -> Result<String> {
 
     progress(&format!("Installing OpenVPN {}…", release.version));
     let log = dir.join("openvpn-install.log");
+    fresh_file(&log)?;
     let mut cmd = Command::new(crate::security::system32("msiexec.exe"));
     cmd.arg("/i").arg(&file).args(["/qn", "/norestart", "/l*v"]).arg(&log);
     // Fresh installs get only what Molehill needs. Upgrades keep whatever
@@ -210,7 +211,10 @@ fn download(url: &str, dest: &PathBuf, progress: &impl Fn(&str)) -> Result<()> {
     let resp = http().get(url).header("User-Agent", &user_agent()).call()?;
     let total: Option<u64> = resp.headers().get("content-length").and_then(|v| v.to_str().ok()?.parse().ok());
     let mut reader = resp.into_body().into_reader();
-    let mut out = std::fs::File::create(dest)?;
+    // A file left from before the folder was locked keeps its own owner and
+    // permissions; never write into it, start from a new one.
+    fresh_file(dest)?;
+    let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(dest)?;
     let mut buf = vec![0u8; 64 * 1024];
     let (mut done, mut last_pct) = (0u64, 0u64);
     loop {
@@ -229,6 +233,15 @@ fn download(url: &str, dest: &PathBuf, progress: &impl Fn(&str)) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Removes whatever is at `path`, so the caller can create it anew.
+fn fresh_file(path: &std::path::Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("removing a leftover {}", path.display())),
+    }
 }
 
 fn verify_signature(file: &PathBuf) -> Result<()> {
@@ -309,6 +322,8 @@ fn install_openconnect(progress: &impl Fn(&str)) -> Result<String> {
 
     progress("Unpacking…");
     let installer_name = format!("openconnect-installer-MinGW64-GnuTLS-v{latest}.exe");
+    let installer = dir.join(&installer_name);
+    fresh_file(&installer)?;
     let status = Command::new(crate::security::system32("tar.exe"))
         .arg("-xf")
         .arg(&zip)
@@ -319,7 +334,6 @@ fn install_openconnect(progress: &impl Fn(&str)) -> Result<String> {
         .status()
         .context("running tar")?;
     let _ = std::fs::remove_file(&zip);
-    let installer = dir.join(&installer_name);
     if !status.success() || !installer.is_file() {
         bail!("The OpenConnect download didn't contain {installer_name}.");
     }
