@@ -154,10 +154,13 @@ with full privileges.
    sign-in waits, and whatever was registered before put back afterwards.
 7. Secrets are kept out of logs: cookies, tokens and passwords are dropped or
    redacted from engine output.
+8. Each tunnel belongs to the user who started it. The service identifies the
+   caller by their Windows SID, and sends a tunnel's events and accepts its
+   commands only for that user; the app, in turn, talks only to the SYSTEM
+   service, not another user posing as it.
 
-Known limits: on a PC shared by several people at once, one user can see and
-disconnect another's tunnels (Molehill is meant for single-user machines).
-GlobalProtect HIP reports are not sent yet; many gateways work without them.
+Known limits: GlobalProtect HIP reports are not sent yet; many gateways work
+without them.
 
 ## Building
 
@@ -214,7 +217,7 @@ docs/brand/           logo, icons and artwork (SVG sources, PNG exports, palette
 5. **Split tunnelling** per connection: only company networks and domains
    through the VPN, internet and DNS on your own connection
 6. **WireGuard**
-7. GlobalProtect HIP reports; per-user tunnels on shared machines
+7. GlobalProtect HIP reports
 8. Code-signed releases and a winget manifest
 
 ## Brand

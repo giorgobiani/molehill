@@ -1,5 +1,6 @@
 //! Connection to the Molehill service, on its own thread. Reconnects forever.
 
+use std::os::windows::io::AsRawHandle;
 use std::time::Duration;
 
 use molehill_core::APP_VERSION;
@@ -7,6 +8,8 @@ use molehill_core::ipc::{self, Event, Request};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::ClientOptions;
 use tokio::sync::mpsc;
+
+use crate::pipeguard;
 
 pub enum ClientEvent {
     Online,
@@ -34,9 +37,12 @@ pub fn start(on_event: impl Fn(ClientEvent) + Send + 'static) -> Client {
             rt.block_on(async move {
                 let mut online = None;
                 loop {
-                    let pipe = match ClientOptions::new().open(ipc::PIPE_NAME) {
-                        Ok(p) => p,
-                        Err(_) => {
+                    // Open with identification-only QoS, then refuse to talk
+                    // to anything but the SYSTEM service: a pipe a standard
+                    // user stood up to phish credentials is not SYSTEM-owned.
+                    let pipe = match ClientOptions::new().security_qos_flags(pipeguard::QOS_FLAGS).open(ipc::PIPE_NAME) {
+                        Ok(p) if pipeguard::server_is_system(p.as_raw_handle()) => p,
+                        _ => {
                             if online != Some(false) {
                                 online = Some(false);
                                 on_event(ClientEvent::Offline);

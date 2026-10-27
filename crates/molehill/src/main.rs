@@ -6,6 +6,7 @@ mod gpcallback;
 mod localauth;
 mod selfupdate;
 mod logo;
+mod pipeguard;
 mod platform;
 mod settings;
 mod tray;

@@ -102,6 +102,10 @@ pub fn forward(url: &str) {
     .concat();
     for _ in 0..20 {
         if let Ok(mut pipe) = std::fs::OpenOptions::new().read(true).write(true).open(ipc::PIPE_NAME) {
+            // Only hand the SSO callback to the real SYSTEM service.
+            if !crate::pipeguard::server_is_system(std::os::windows::io::AsRawHandle::as_raw_handle(&pipe)) {
+                return;
+            }
             let _ = pipe.write_all(lines.as_bytes());
             let _ = pipe.flush();
             // Let the service read it before the pipe closes.
