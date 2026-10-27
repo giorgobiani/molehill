@@ -60,6 +60,29 @@ pub fn system32(exe: &str) -> std::path::PathBuf {
     std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| "C:\\Windows".into()).join("System32").join(exe)
 }
 
+/// Variables to remove from the environment of the OpenConnect processes
+/// the service starts; [`engine_env`] sets their replacements.
+pub const ENGINE_ENV_REMOVE: &[&str] = &["LANGUAGE", "LC_MESSAGES", "LANG"];
+
+/// Environment for the OpenConnect processes the service starts as SYSTEM
+/// (the sign-in helper, the tunnel, the version probe). Their MinGW libraries
+/// look for data under compiled-in paths without a drive letter
+/// (`\usr\x86_64-w64-mingw32\sys-root\mingw\…`), which land in a `C:\usr` any
+/// signed-in user may create. These point every such lookup somewhere only
+/// administrators can write:
+/// - `LC_ALL=C`: gettext keeps the built-in messages and opens no catalog.
+/// - `GNUTLS_SYSTEM_PRIORITY_FILE`: a path in the admin-only OpenConnect
+///   folder instead of `\usr\…\etc\gnutls\config` (absent means no system
+///   policy, as now).
+/// - `XML_CATALOG_FILES` empty: libxml2 loads no default catalog.
+pub fn engine_env(openconnect_dir: &Path) -> [(&'static str, std::ffi::OsString); 3] {
+    [
+        ("LC_ALL", "C".into()),
+        ("GNUTLS_SYSTEM_PRIORITY_FILE", openconnect_dir.join("gnutls-system-priority.conf").into_os_string()),
+        ("XML_CATALOG_FILES", "".into()),
+    ]
+}
+
 /// Creates `dir` and restricts it to SYSTEM and Administrators. Used for the
 /// generated configs, management passwords and downloaded installers.
 ///
@@ -254,6 +277,19 @@ mod tests {
         let ok = unsafe { GetSecurityInfo(handle.0, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, Some(&mut owner), None, None, None, Some(&mut sd)) }.is_ok();
         let _sd = Descriptor(sd);
         ok && unsafe { IsWellKnownSid(owner, WinLocalSystemSid) }.as_bool()
+    }
+
+    #[test]
+    fn engine_lookups_point_at_admin_only_places() {
+        let dir = Path::new(r"C:\Program Files\OpenConnect");
+        let env: std::collections::HashMap<_, _> = engine_env(dir).into_iter().collect();
+        assert_eq!(env["LC_ALL"], "C");
+        assert_eq!(env["XML_CATALOG_FILES"], "");
+        let priority = Path::new(&env["GNUTLS_SYSTEM_PRIORITY_FILE"]);
+        assert!(priority.starts_with(dir), "{}", priority.display());
+        // Nothing may point at the driveless MinGW prefix.
+        assert!(env.values().all(|v| !v.to_string_lossy().contains(r"\usr\")));
+        assert!(ENGINE_ENV_REMOVE.iter().all(|r| !env.contains_key(r)));
     }
 
     #[test]

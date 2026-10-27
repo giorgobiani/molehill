@@ -140,8 +140,14 @@ impl Session {
 
     /// Step 1: the sign-in helper. `Ok(None)` means the user cancelled.
     async fn authenticate(&mut self, spec: &Spec, dir: &std::path::Path, cmds: &mut UnboundedReceiver<TunnelCmd>) -> Result<Option<AuthResult>> {
-        let mut helper = Command::new(std::env::current_exe()?)
+        let mut helper = Command::new(std::env::current_exe()?);
+        for var in crate::security::ENGINE_ENV_REMOVE {
+            helper.env_remove(var);
+        }
+        let mut helper = helper
             .arg("oc-auth")
+            .envs(crate::security::engine_env(dir))
+            .current_dir(dir)
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -262,6 +268,10 @@ impl Session {
         // Just the path: on Windows openconnect runs `cscript.exe /e:JScript "<script>"` itself.
         let script = dir.join("vpnc-script-win.js").display().to_string();
         let mut cmd = Command::new(dir.join("openconnect.exe"));
+        for var in crate::security::ENGINE_ENV_REMOVE {
+            cmd.env_remove(var);
+        }
+        cmd.envs(crate::security::engine_env(dir));
         cmd.arg(format!("--protocol={}", spec.protocol))
             .arg("--cookie-on-stdin")
             .arg("--non-inter")

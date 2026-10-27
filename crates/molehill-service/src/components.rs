@@ -65,7 +65,12 @@ pub fn openvpn_bin_dir() -> Option<PathBuf> {
 
 fn openvpn_version() -> Option<String> {
     use std::os::windows::process::CommandExt;
-    let out = Command::new(openvpn_exe()?).arg("--version").creation_flags(CREATE_NO_WINDOW).output().ok()?;
+    let exe = openvpn_exe()?;
+    let mut cmd = Command::new(&exe);
+    if let Some(bin) = exe.parent() {
+        cmd.current_dir(bin);
+    }
+    let out = cmd.arg("--version").creation_flags(CREATE_NO_WINDOW).output().ok()?;
     // "OpenVPN 2.7.8 [git:...] x86_64-w64-mingw32 ..."
     let text = String::from_utf8_lossy(&out.stdout);
     let first = text.lines().next()?;
@@ -279,8 +284,18 @@ pub fn openconnect_dir() -> Option<PathBuf> {
 
 fn openconnect_version() -> Option<String> {
     use std::os::windows::process::CommandExt;
-    let exe = openconnect_dir()?.join("openconnect.exe");
-    let out = Command::new(exe).arg("--version").creation_flags(CREATE_NO_WINDOW).output().ok()?;
+    let dir = openconnect_dir()?;
+    let mut cmd = Command::new(dir.join("openconnect.exe"));
+    for var in security::ENGINE_ENV_REMOVE {
+        cmd.env_remove(var);
+    }
+    let out = cmd
+        .arg("--version")
+        .envs(security::engine_env(&dir))
+        .current_dir(&dir)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
     // "OpenConnect version v9.21"
     let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     let line = text.lines().find(|l| l.starts_with("OpenConnect version"))?;
