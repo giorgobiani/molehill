@@ -770,7 +770,11 @@ fn authenticate(req: AuthRequest, input: Input) -> (Result<Next>, Input) {
             bail!("{}", c.last_error.clone().unwrap_or_else(|| "Sign-in failed".into()));
         }
         let cookie = cstr(unsafe { (c.api.get_cookie)(vpn) }).ok_or_else(|| anyhow!("the server returned no session cookie"))?;
-        let connect_url = cstr(unsafe { (c.api.get_connect_url)(vpn) }).unwrap_or_else(|| c.req.server.clone());
+        let connect_url = cstr(unsafe { (c.api.get_connect_url)(vpn) }).unwrap_or_else(|| {
+            // What the user typed, which may be a bare host name.
+            let server = c.req.server.trim();
+            if server.starts_with("https://") { server.to_string() } else { format!("https://{server}") }
+        });
         let host = cstr(unsafe { (c.api.get_hostname)(vpn) });
         let dns = cstr(unsafe { (c.api.get_dnsname)(vpn) });
         let resolve = match (dns, host) {

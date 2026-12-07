@@ -120,6 +120,11 @@ impl Session {
 
     async fn run(&mut self, spec: Spec, cmds: &mut UnboundedReceiver<TunnelCmd>) -> Result<()> {
         self.set(TunnelState::Connecting, "Signing in");
+        // Anyone on the machine can reach the pipe; these become arguments of
+        // a LocalSystem process.
+        if !molehill_core::ocauth::PROTOCOLS.contains(&spec.protocol.as_str()) {
+            bail!("Unsupported OpenConnect protocol “{}”", spec.protocol);
+        }
         let dir = components::openconnect_dir().ok_or_else(|| anyhow!("OpenConnect is not installed. Install it from Components."))?;
         let auth = match spec.auth.clone() {
             Some(auth) => *auth,
@@ -128,13 +133,21 @@ impl Session {
                 None => return Ok(()), // cancelled by the user
             },
         };
+        // Also for the helper's own result: it echoes what the server sent.
+        auth.validate().map_err(|e| anyhow!("Refusing the sign-in result: {e}"))?;
         self.tunnel(&spec, &dir, auth, cmds).await
     }
 
     /// Step 1: the sign-in helper. `Ok(None)` means the user cancelled.
     async fn authenticate(&mut self, spec: &Spec, dir: &std::path::Path, cmds: &mut UnboundedReceiver<TunnelCmd>) -> Result<Option<AuthResult>> {
-        let mut helper = Command::new(std::env::current_exe()?)
+        let mut helper = Command::new(std::env::current_exe()?);
+        for var in crate::security::ENGINE_ENV_REMOVE {
+            helper.env_remove(var);
+        }
+        let mut helper = helper
             .arg("oc-auth")
+            .envs(crate::security::engine_env(dir))
+            .current_dir(dir)
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -255,6 +268,10 @@ impl Session {
         // Just the path: on Windows openconnect runs `cscript.exe /e:JScript "<script>"` itself.
         let script = dir.join("vpnc-script-win.js").display().to_string();
         let mut cmd = Command::new(dir.join("openconnect.exe"));
+        for var in crate::security::ENGINE_ENV_REMOVE {
+            cmd.env_remove(var);
+        }
+        cmd.envs(crate::security::engine_env(dir));
         cmd.arg(format!("--protocol={}", spec.protocol))
             .arg("--cookie-on-stdin")
             .arg("--non-inter")
@@ -266,7 +283,8 @@ impl Session {
         if let Some(r) = &auth.resolve {
             cmd.arg(format!("--resolve={r}"));
         }
-        cmd.arg(&auth.connect_url);
+        // The server is the only positional argument; nothing after `--` is an option.
+        cmd.arg("--").arg(&auth.connect_url);
         let mut child = cmd
             .current_dir(dir)
             .creation_flags(CREATE_NO_WINDOW)

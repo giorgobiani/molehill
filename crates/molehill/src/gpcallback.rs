@@ -101,7 +101,16 @@ pub fn forward(url: &str) {
     ]
     .concat();
     for _ in 0..20 {
-        if let Ok(mut pipe) = std::fs::OpenOptions::new().read(true).write(true).open(ipc::PIPE_NAME) {
+        let open = std::os::windows::fs::OpenOptionsExt::security_qos_flags(
+            std::fs::OpenOptions::new().read(true).write(true),
+            crate::pipeguard::QOS_FLAGS,
+        )
+        .open(ipc::PIPE_NAME);
+        if let Ok(mut pipe) = open {
+            // Only hand the SSO callback to the real service.
+            if !crate::pipeguard::server_is_trusted(std::os::windows::io::AsRawHandle::as_raw_handle(&pipe)) {
+                return;
+            }
             let _ = pipe.write_all(lines.as_bytes());
             let _ = pipe.flush();
             // Let the service read it before the pipe closes.
