@@ -91,6 +91,8 @@ struct App {
     menu_items: Rc<VecModel<MenuTunnel>>,
     menu_at: Cell<(i32, i32)>,
     menu_hidden_at: Cell<Option<Instant>>,
+    /// A refresh for service events is already queued behind them.
+    refresh_queued: Cell<bool>,
 }
 
 thread_local! {
@@ -152,6 +154,7 @@ fn main() -> anyhow::Result<()> {
         menu_items: Rc::new(VecModel::default()),
         menu_at: Cell::new((0, 0)),
         menu_hidden_at: Cell::new(None),
+        refresh_queued: Cell::new(false),
     });
     app.menu.set_tunnels(ModelRc::from(app.menu_items.clone()));
     app.ui.set_connections(ModelRc::from(app.connections.clone()));
@@ -488,7 +491,14 @@ impl App {
             self.show();
             self.ui.set_page(Page::List);
         }
-        self.refresh();
+        // One refresh per burst, not per event: after a sleep the service can
+        // have a long backlog (log lines, retries) for the app to work through.
+        if !self.refresh_queued.replace(true) {
+            on_ui(|app| {
+                app.refresh_queued.set(false);
+                app.refresh();
+            });
+        }
     }
 
     fn on_event(&self, st: &mut State, ev: Event) {
