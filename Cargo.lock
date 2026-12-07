@@ -2992,7 +2992,7 @@ dependencies = [
 
 [[package]]
 name = "molehill"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "molehill-core",
@@ -3012,7 +3012,7 @@ dependencies = [
 
 [[package]]
 name = "molehill-core"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "base64",
@@ -3027,7 +3027,7 @@ dependencies = [
 
 [[package]]
 name = "molehill-service"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "base64",
