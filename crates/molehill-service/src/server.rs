@@ -25,7 +25,9 @@ const MAX_TUNNELS_PER_OWNER: usize = 16;
 const MAX_NAME: usize = 128;
 /// A whole request line, generous enough for an inlined `.ovpn` with certs.
 const MAX_LINE: usize = 1024 * 1024;
-/// Per-client outbound queue; a client that stops reading is dropped.
+/// Per-client outbound queue. A client that stops reading (an app suspended
+/// while the machine sleeps, say) is disconnected once it fills, and gets a
+/// fresh snapshot when it reconnects instead of hours of stale events.
 const OUT_QUEUE: usize = 1024;
 /// How many ended tunnels' final statuses to keep, so the map can't grow for
 /// the service's lifetime.
@@ -110,13 +112,14 @@ impl Manager {
         }
     }
 
-    fn connect(self: &Arc<Self>, owner: Owner, id: String, name: String, spec: TunnelSpec) {
+    /// Starts a tunnel for `owner`. A refusal is returned for the asking
+    /// client alone, not broadcast to every user's app.
+    fn connect(self: &Arc<Self>, owner: Owner, id: String, name: String, spec: TunnelSpec) -> Result<(), &'static str> {
         // The id names files under the service's run directory and the
         // network adapter: anyone on the machine can reach the pipe, so it
         // must not carry a path.
         if !valid_id(&id) {
-            self.emit(Event::Error { message: "Rejected a connection with a malformed id.".into() });
-            return;
+            return Err("Rejected a connection with a malformed id.");
         }
         let name: String = name.chars().take(MAX_NAME).collect();
         let (tx, rx) = mpsc::unbounded_channel();
@@ -124,8 +127,7 @@ impl Manager {
             let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if inner.owners.get(&id).is_some_and(|o| o != &owner) {
                 drop(inner);
-                self.emit(Event::Error { message: "That connection belongs to another user.".into() });
-                return;
+                return Err("That connection belongs to another user.");
             }
             if inner.tunnels.contains_key(&id) {
                 // Already running: tell the client where it stands, so a
@@ -135,17 +137,15 @@ impl Manager {
                 if let Some(st) = st {
                     self.emit(Event::Status(st));
                 }
-                return;
+                return Ok(());
             }
             if inner.installing {
                 drop(inner);
-                self.emit(Event::Error { message: "A component update is running, try again in a moment.".into() });
-                return;
+                return Err("A component update is running, try again in a moment.");
             }
             if inner.tunnels.values().filter(|c| c.owner == owner).count() >= MAX_TUNNELS_PER_OWNER {
                 drop(inner);
-                self.emit(Event::Error { message: "Too many connections at once; disconnect one first.".into() });
-                return;
+                return Err("Too many connections at once; disconnect one first.");
             }
             inner.ended.retain(|e| e != &id);
             inner.owners.insert(id.clone(), owner.clone());
@@ -166,6 +166,7 @@ impl Manager {
                 }
             }
         });
+        Ok(())
     }
 
     /// Sends a command to one tunnel, only if `owner` owns it.
@@ -363,7 +364,9 @@ async fn handle_client(pipe: NamedPipeServer, mgr: Arc<Manager>) {
     let fwd_tx = out_tx.clone();
     let fwd_owner = owner.clone();
     let fwd_mgr = mgr.clone();
-    let forward = tokio::spawn(async move {
+    // Ends when this client can no longer be kept in sync; the connection is
+    // then closed, so the app reconnects and starts again from a Welcome.
+    let mut forward = tokio::spawn(async move {
         loop {
             match events.recv().await {
                 Ok(ev) => {
@@ -374,12 +377,17 @@ async fn handle_client(pipe: NamedPipeServer, mgr: Arc<Manager>) {
                     {
                         continue;
                     }
-                    // A client that isn't draining its queue is dropped.
                     if fwd_tx.try_send(ev).is_err() {
+                        warn!("a client stopped reading its events, closing it");
                         break;
                     }
                 }
-                Err(broadcast::error::RecvError::Lagged(n)) => warn!("client lagged by {n} events"),
+                // Missed events may include a status change; the app would
+                // show a stale state from then on.
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    warn!("a client missed {n} events, closing it");
+                    break;
+                }
                 Err(broadcast::error::RecvError::Closed) => break,
             }
         }
@@ -395,7 +403,11 @@ async fn handle_client(pipe: NamedPipeServer, mgr: Arc<Manager>) {
     let mut reader = BufReader::new(read);
     let mut line = Vec::new();
     loop {
-        match read_line_bounded(&mut reader, &mut line, MAX_LINE).await {
+        let read = tokio::select! {
+            read = read_line_bounded(&mut reader, &mut line, MAX_LINE) => read,
+            _ = &mut forward => break,
+        };
+        match read {
             Ok(0) => break,
             Ok(_) => {}
             Err(e) => {
@@ -423,7 +435,9 @@ async fn handle_client(pipe: NamedPipeServer, mgr: Arc<Manager>) {
             }
             Request::Connect { id, name, spec } => {
                 info!("connect {name} ({id})");
-                mgr.connect(owner.clone(), id, name, spec);
+                if let Err(message) = mgr.connect(owner.clone(), id, name, spec) {
+                    let _ = out_tx.try_send(Event::Error { message: message.into() });
+                }
             }
             Request::Disconnect { id } => mgr.send(&owner, &id, TunnelCmd::Disconnect),
             Request::DisconnectAll => mgr.disconnect_owned(&owner),
@@ -551,6 +565,18 @@ mod tests {
     }
 
     #[test]
+    fn another_users_connection_cannot_be_taken_over() {
+        let mgr = manager();
+        register(&mgr, "t1", "A");
+        let mut events = mgr.events.subscribe();
+        let spec = TunnelSpec::OpenVpn { config: String::new(), username: None, password: None };
+        assert!(mgr.connect("B".into(), "t1".into(), "T".into(), spec).is_err());
+        // The refusal is for B's app only, not broadcast to A's.
+        assert!(events.try_recv().is_err());
+        assert!(mgr.owns("t1", "A"));
+    }
+
+    #[test]
     fn disconnect_owned_leaves_other_users_alone() {
         let mgr = manager();
         let (txa, mut rxa) = mpsc::unbounded_channel();
@@ -598,6 +624,41 @@ mod tests {
         assert!(inner.statuses.len() <= MAX_ENDED);
         assert!(inner.owners.len() <= MAX_ENDED);
         assert!(!inner.owners.contains_key("t"), "the oldest ended tunnel was not evicted");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_client_that_stops_reading_is_disconnected() {
+        // An app suspended while the machine sleeps: it said Hello, then
+        // stopped reading. Once its queue is full the service must close the
+        // pipe (the app then reconnects and resyncs), not keep it open with
+        // nothing reaching it any more.
+        use tokio::io::AsyncReadExt;
+        use tokio::net::windows::named_pipe::ClientOptions;
+        let name = format!(r"\\.\pipe\molehill-test-lag-{}", std::process::id());
+        let server = ServerOptions::new().first_pipe_instance(true).create(&name).unwrap();
+        let mut client = ClientOptions::new().security_qos_flags(0x0011_0000).open(&name).unwrap();
+        server.connect().await.unwrap();
+        let mgr = manager();
+        let handler = tokio::spawn(handle_client(server, mgr.clone()));
+        client.write_all(ipc::encode(&Request::Hello { version: APP_VERSION.into() }).as_bytes()).await.unwrap();
+        // Ownerless events reach every client; paced so the per-client queue,
+        // not the broadcast channel, is what overflows.
+        let message = "x".repeat(1024);
+        for _ in 0..40 {
+            for _ in 0..100 {
+                mgr.emit(Event::Error { message: message.clone() });
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            if handler.is_finished() {
+                break;
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(5), handler).await.expect("the service kept a client that stopped reading").unwrap();
+        // Now the app wakes up: it drains what was buffered, then sees the end.
+        let mut sink = Vec::new();
+        // EOF or a broken pipe both mean closed; only hanging is wrong.
+        let _ = tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut sink)).await.expect("the pipe was left open");
+        assert!(!sink.is_empty(), "nothing was delivered before the close");
     }
 
     #[tokio::test]

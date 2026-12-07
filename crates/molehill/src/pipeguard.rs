@@ -6,6 +6,7 @@ use std::os::windows::io::RawHandle;
 
 use windows::Win32::Foundation::{HANDLE, HLOCAL, LocalFree};
 use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+use windows::Win32::System::Pipes::GetNamedPipeServerSessionId;
 use windows::Win32::Security::{
     IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
@@ -15,12 +16,21 @@ use windows::Win32::Security::{
 /// anything else. (`SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`.)
 pub const QOS_FLAGS: u32 = 0x0011_0000;
 
-/// Whether the pipe `handle` belongs to the service: its owner is LocalSystem
-/// or Administrators. Objects LocalSystem creates are owned by Administrators
-/// by default (the live pipe reads `O:BA`), and a standard user can make
-/// neither the owner of a pipe they create, so a pipe stood up to impersonate
-/// the service fails this check.
+/// Whether the pipe `handle` belongs to the service.
+///
+/// - Its owner is LocalSystem or Administrators. Objects LocalSystem creates
+///   are owned by Administrators by default (the live pipe reads `O:BA`), and
+///   a standard user can make neither the owner of a pipe they create, so a
+///   pipe stood up first to impersonate the service fails this.
+/// - The server end runs in session 0, where services run. An instance added
+///   to the service's own pipe shares its owner, so the owner alone can't tell
+///   it apart; the service's pipe DACL denies users that right, and this is
+///   the second line: a user's process runs in their own session.
 pub fn server_is_trusted(handle: RawHandle) -> bool {
+    let mut session = u32::MAX;
+    if unsafe { GetNamedPipeServerSessionId(HANDLE(handle as *mut _), &mut session) }.is_err() || session != 0 {
+        return false;
+    }
     let mut owner = PSID::default();
     let mut sd = PSECURITY_DESCRIPTOR::default();
     let rc = unsafe {
@@ -50,6 +60,10 @@ mod tests {
         let _server = ServerOptions::new().first_pipe_instance(true).create(&name).unwrap();
         let client = ClientOptions::new().security_qos_flags(QOS_FLAGS).open(&name).unwrap();
         let elevated = unsafe { windows::Win32::UI::Shell::IsUserAnAdmin() }.as_bool();
-        assert_eq!(server_is_trusted(client.as_raw_handle()), elevated);
+        // A test run from a desktop is in a user session, so even elevated
+        // its pipe isn't the service's; CI runners run in session 0.
+        let mut session = u32::MAX;
+        let _ = unsafe { windows::Win32::System::Pipes::GetNamedPipeClientSessionId(HANDLE(_server.as_raw_handle() as *mut _), &mut session) };
+        assert_eq!(server_is_trusted(client.as_raw_handle()), elevated && session == 0);
     }
 }
