@@ -87,6 +87,14 @@ export component TrayMenu inherits Window {
     callback disconnect-all();
     callback quit();
     callback dismiss();
+    // Flipped by the app each time the menu opens. A reopened window comes back
+    // blank, and Slint would otherwise only redraw what changed, so this marks
+    // the whole menu for redrawing. Both colors are fully transparent.
+    in property <bool> repaint;
+
+    Rectangle {
+        background: root.repaint ? #ffffff00 : #00000000;
+    }
 
     forward-focus: keys;
     keys := FocusScope {

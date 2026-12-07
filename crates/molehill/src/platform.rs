@@ -21,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowTextW, HWND_TOPMOST, ICON_BIG, ICON_SMALL, SM_CXICON,
     SM_CXSMICON, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
     MINMAXINFO, PostMessageW, RegisterWindowMessageW, SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_DPICHANGED, WM_ENDSESSION,
-    WM_GETMINMAXINFO, WM_QUERYENDSESSION, WM_SETICON, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, GetClientRect, GetCursorPos,
+    WM_GETMINMAXINFO, WM_QUERYENDSESSION, WM_SETICON, WM_STYLECHANGING, STYLESTRUCT, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, GetClientRect, GetCursorPos,
     SM_CYVIRTUALSCREEN, WM_EXITSIZEMOVE, WM_SETTINGCHANGE, SWP_NOMOVE,
 };
 use windows::core::{BOOL, PCWSTR, w};
@@ -194,9 +194,13 @@ fn place_main_once(hwnd: HWND) {
 pub fn style_menu(hwnd: HWND) {
     unsafe {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let wanted = (ex | WS_EX_TOOLWINDOW.0 as isize) & !(WS_EX_APPWINDOW.0 as isize);
+        let wanted = tool_window_style(ex as u32) as isize;
         if ex != wanted {
-            // The taskbar only notices the style change across a hide/show.
+            // Only on the first show: from then on menu_proc keeps the style
+            // (winit rewrites it on every show and hide). The taskbar only
+            // notices the change across a hide/show, which also wipes the
+            // window, and the subclass isn't installed yet, so the hide
+            // doesn't close the menu.
             let _ = ShowWindow(hwnd, SW_HIDE);
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, wanted);
             let _ = ShowWindow(hwnd, SW_SHOW);
@@ -207,9 +211,20 @@ pub fn style_menu(hwnd: HWND) {
     }
 }
 
+/// No taskbar button: a tool window, never an app window.
+fn tool_window_style(ex: u32) -> u32 {
+    (ex | WS_EX_TOOLWINDOW.0) & !WS_EX_APPWINDOW.0
+}
+
 unsafe extern "system" fn menu_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
     if msg == WM_ACTIVATE && (wp.0 & 0xffff) as u32 == WA_INACTIVE {
         let _ = slint::invoke_from_event_loop(|| crate::with_app(|app| app.hide_menu()));
+    }
+    if msg == WM_STYLECHANGING && wp.0 as i32 == GWL_EXSTYLE.0 {
+        // winit sets its own extended style on every show and hide; keep the
+        // menu out of the taskbar without hiding and re-showing it.
+        let change = unsafe { &mut *(lp.0 as *mut STYLESTRUCT) };
+        change.styleNew = tool_window_style(change.styleNew);
     }
     unsafe { DefSubclassProc(hwnd, msg, wp, lp) }
 }

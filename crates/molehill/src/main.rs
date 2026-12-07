@@ -343,8 +343,17 @@ impl App {
         let _ = self.menu.show();
         platform::when_ready(self.menu.as_weak(), platform::MENU_TITLE, 25, |hwnd| {
             platform::style_menu(hwnd);
-            with_app(|app| platform::place_menu(hwnd, app.menu_at.get()));
+            with_app(|app| {
+                platform::place_menu(hwnd, app.menu_at.get());
+                app.repaint_menu();
+            });
         });
+    }
+
+    /// Redraws the whole menu: Windows drops a hidden window's pixels, and
+    /// Slint's software renderer would only redraw what changed.
+    fn repaint_menu(&self) {
+        self.menu.set_repaint(!self.menu.get_repaint());
     }
 
     fn hide_menu(&self) {
