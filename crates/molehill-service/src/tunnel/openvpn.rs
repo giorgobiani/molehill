@@ -29,6 +29,13 @@ use crate::server::{Manager, TunnelCmd, status};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// How long a tunnel may go without a connection (first connect, or after
+/// losing one) before Molehill stops OpenVPN instead of letting it retry
+/// forever. Time spent waiting for the user doesn't count.
+const RETRY_BUDGET: Duration = Duration::from_secs(90);
+/// `tapctl` normally answers in well under a second.
+const ADAPTER_TIMEOUT: Duration = Duration::from_secs(30);
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Purpose {
     Credentials,
@@ -78,6 +85,13 @@ struct Session {
     /// The last credentials sent were a plain username/password (no OTP or
     /// challenge in them), so a rejection means the password itself is wrong.
     last_plain: bool,
+    /// When to stop retrying if there's still no connection; `None` while
+    /// connected. Paused while a prompt waits for the user.
+    give_up_at: Option<Instant>,
+    /// Why OpenVPN last said it was reconnecting.
+    retry_reason: Option<String>,
+    /// Set when Molehill stopped the tunnel for not connecting in time.
+    gave_up: Option<String>,
 }
 
 pub async fn run(
@@ -109,6 +123,9 @@ pub async fn run(
         log_tail: Arc::new(Mutex::new(VecDeque::new())),
         files: Vec::new(),
         last_plain: false,
+        give_up_at: None,
+        retry_reason: None,
+        gave_up: None,
     };
     let result = s.run(config, &mut cmds).await;
     s.clear_prompt();
@@ -162,6 +179,10 @@ impl Session {
     fn clear_prompt(&mut self) {
         if self.pending.take().is_some() {
             self.mgr.clear_prompt(&self.id);
+            // The clock was paused for the user; give the attempt a full budget.
+            if self.give_up_at.is_some() {
+                self.give_up_at = Some(Instant::now() + RETRY_BUDGET);
+            }
         }
     }
 
@@ -196,7 +217,10 @@ impl Session {
 
         let busy = self.mgr.active_tunnels();
         let cfg_for_adapter = config.clone();
-        tokio::task::spawn_blocking(move || ensure_adapter(&cfg_for_adapter, busy)).await.ok();
+        let adapter = tokio::task::spawn_blocking(move || ensure_adapter(&cfg_for_adapter, busy));
+        if tokio::time::timeout(ADAPTER_TIMEOUT, adapter).await.is_err() {
+            warn!("{}: tapctl did not answer, starting OpenVPN anyway", self.name);
+        }
 
         let port = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
         let mut child = Command::new(&exe)
@@ -271,6 +295,7 @@ impl Session {
         self.send("state on").await;
         self.send("bytecount 2").await;
         self.send("hold release").await;
+        self.give_up_at = Some(Instant::now() + RETRY_BUDGET);
 
         let mut mgmt_open = true;
         let mut cmds_open = true;
@@ -302,6 +327,23 @@ impl Session {
                     }
                 },
                 status = child.wait() => break status?,
+                // OpenVPN retries forever by default (a profile rarely sets
+                // connect-retry-max), e.g. a DNS lookup that keeps failing after
+                // the machine slept. Stop it and say why, rather than spin.
+                _ = tokio::time::sleep_until(self.give_up_at.unwrap_or_else(|| Instant::now() + Duration::from_secs(86400))),
+                    if self.give_up_at.is_some() && self.pending.is_none() && !self.stopping =>
+                {
+                    let why = self.retry_reason.clone().unwrap_or_else(|| self.failure_reason(None));
+                    let message = format!("No connection after {} s, stopped trying: {why}", RETRY_BUDGET.as_secs());
+                    warn!("{}: {message}", self.name);
+                    self.gave_up = Some(message);
+                    self.give_up_at = None;
+                    self.stopping = true;
+                    self.clear_prompt();
+                    self.set(TunnelState::Disconnecting, "Giving up");
+                    self.send("signal SIGTERM").await;
+                    kill_at = Some(Instant::now() + Duration::from_secs(8));
+                }
                 _ = tokio::time::sleep_until(kill_at.unwrap_or_else(|| Instant::now() + Duration::from_secs(86400))), if kill_at.is_some() => {
                     warn!("{}: openvpn did not exit, killing it", self.name);
                     let _ = child.start_kill();
@@ -316,7 +358,11 @@ impl Session {
         }
         self.local_ip = None;
         self.since = None;
-        if self.stopping { Ok(()) } else { Err(anyhow!("{}", self.failure_reason(exit.code()))) }
+        match (self.gave_up.take(), self.stopping) {
+            (Some(message), _) => Err(anyhow!("{message}")),
+            (None, true) => Ok(()),
+            (None, false) => Err(anyhow!("{}", self.failure_reason(exit.code()))),
+        }
     }
 
     async fn handle_line(&mut self, line: &str) {
@@ -358,6 +404,8 @@ impl Session {
             "ASSIGN_IP" => self.set(progress(self), "Assigning address"),
             "ADD_ROUTES" => self.set(progress(self), "Adding routes"),
             "CONNECTED" => {
+                self.give_up_at = None;
+                self.retry_reason = None;
                 self.clear_prompt();
                 self.auth_failed = false;
                 self.local_ip = (!ip.is_empty()).then(|| ip.to_string());
@@ -373,6 +421,11 @@ impl Session {
                     "ping-restart" | "ping-exit" => "Connection lost".to_string(),
                     other => other.replace('-', " "),
                 };
+                // The budget runs from the first retry, not from each one.
+                if self.give_up_at.is_none() {
+                    self.give_up_at = Some(Instant::now() + RETRY_BUDGET);
+                }
+                self.retry_reason = Some(why.clone());
                 self.set(TunnelState::Reconnecting, why);
             }
             "EXITING" => self.set(TunnelState::Disconnecting, "Closing"),
