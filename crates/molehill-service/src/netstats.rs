@@ -67,9 +67,9 @@ fn uninstall_device(instance: &HSTRING) -> Result<()> {
 }
 
 fn subkeys(path: &str) -> Result<Vec<String>> {
-    let path = HSTRING::from(path);
+    let wide = HSTRING::from(path);
     let mut key = HKEY::default();
-    unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, &path, None, KEY_READ, &mut key) }.ok()?;
+    unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, &wide, None, KEY_READ, &mut key) }.ok()?;
     let mut names = Vec::new();
     let mut buf = [0u16; 256];
     let err = loop {
