@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result, bail};
-use windows::Win32::Foundation::{CloseHandle, ERROR_NOT_ALL_ASSIGNED, GetLastError, HANDLE, HLOCAL, LUID, LocalFree};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_NOT_ALL_ASSIGNED, ERROR_PATH_NOT_FOUND, GetLastError, HANDLE, HLOCAL, LUID, LocalFree};
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
     SetSecurityInfo,
@@ -14,10 +14,10 @@ use windows::Win32::Security::{
     ACL, AdjustTokenPrivileges, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
     IsWellKnownSid, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, OWNER_SECURITY_INFORMATION,
     PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_PRIVILEGE_ENABLED, SECURITY_ATTRIBUTES,
-    TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_PRIVILEGES_ATTRIBUTES, WinLocalSystemSid,
+    TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_PRIVILEGES_ATTRIBUTES, WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
 use windows::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     GetFileInformationByHandle, OPEN_EXISTING, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
 };
@@ -28,7 +28,12 @@ use windows::Win32::Security::{GetTokenInformation, RevertToSelf, TOKEN_QUERY, T
 use windows::core::{BOOL, HSTRING, PCWSTR, PWSTR, w};
 
 /// SYSTEM and Administrators: full control. Interactive (logged-on) users:
-/// read/write, which is what talking to the service needs. Nobody else.
+/// read and write, which is what talking to the service needs, but spelled
+/// out as `FILE_GENERIC_READ | FILE_GENERIC_WRITE` minus
+/// `FILE_CREATE_PIPE_INSTANCE` (0x12019b). `GW` would include that right (it
+/// is `FILE_APPEND_DATA` for a pipe) and let any user add their own server
+/// instance of the service's pipe, which shares its owner and so looks
+/// genuine to the app. Nobody else.
 fn pipe_descriptor() -> Result<usize> {
     static SD: OnceLock<usize> = OnceLock::new();
     if let Some(sd) = SD.get() {
@@ -37,7 +42,7 @@ fn pipe_descriptor() -> Result<usize> {
     let mut sd = PSECURITY_DESCRIPTOR::default();
     unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            w!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)"),
+            w!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12019b;;;IU)"),
             SDDL_REVISION_1,
             &mut sd,
             None,
@@ -168,14 +173,69 @@ fn lock_dir(dir: &Path, users_read: bool) -> Result<()> {
     // would shut them out of their own folder.
     let dev = std::env::var_os("MOLEHILL_SERVICE_DIR").is_some();
     for (level, read) in [(root.as_path(), false), (dir, users_read)] {
-        std::fs::create_dir_all(level)?;
         if dev {
+            std::fs::create_dir_all(level)?;
             continue;
         }
-        secure(level, if read { READABLE_SDDL } else { PRIVATE_SDDL })
-            .with_context(|| format!("securing {}", level.display()))?;
+        let sddl = if read { READABLE_SDDL } else { PRIVATE_SDDL };
+        match owner_is_trusted(level).with_context(|| format!("checking {}", level.display()))? {
+            Some(true) => {}
+            // Someone else made it first (users may create folders in
+            // ProgramData). Taking it over wouldn't revoke handles they
+            // already hold or fix what they put inside, so start afresh.
+            Some(false) => {
+                let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                let name = level.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let aside = level.with_file_name(format!("{name}.untrusted-{stamp}"));
+                std::fs::rename(level, &aside).with_context(|| format!("moving aside {}, which someone else created", level.display()))?;
+                tracing::warn!("{} was created by someone else; moved it to {}", level.display(), aside.display());
+                create_locked(level, sddl)?;
+            }
+            None => create_locked(level, sddl)?,
+        }
+        secure(level, sddl).with_context(|| format!("securing {}", level.display()))?;
     }
     Ok(())
+}
+
+/// Creates `path` with its owner and DACL in place from the first instant,
+/// so nobody else can get a handle to it in between. Fails if it exists.
+fn create_locked(path: &Path, sddl: PCWSTR) -> Result<()> {
+    let sd = Descriptor::from_sddl(sddl)?;
+    let sa = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd.0.0, bInheritHandle: false.into() };
+    unsafe { CreateDirectoryW(&HSTRING::from(path.as_os_str()), Some(&sa)) }
+        .with_context(|| format!("creating {}", path.display()))
+}
+
+/// Whether the existing `path` is owned by SYSTEM or Administrators (anything
+/// the service or an installer made); `None` if it doesn't exist. A folder
+/// whose DACL keeps the service from even reading its owner counts as
+/// someone else's.
+fn owner_is_trusted(path: &Path) -> Result<Option<bool>> {
+    let _one = SECURING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _privileges = Privileges::enable(&[w!("SeRestorePrivilege"), w!("SeBackupPrivilege")]);
+    let handle = unsafe {
+        CreateFileW(
+            &HSTRING::from(path.as_os_str()),
+            READ_CONTROL.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    };
+    let handle = match handle {
+        Ok(h) => Handle(h),
+        Err(e) if e.code() == ERROR_FILE_NOT_FOUND.to_hresult() || e.code() == ERROR_PATH_NOT_FOUND.to_hresult() => return Ok(None),
+        Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => return Ok(Some(false)),
+        Err(e) => return Err(e.into()),
+    };
+    let (mut owner, mut sd) = (PSID::default(), PSECURITY_DESCRIPTOR::default());
+    unsafe { GetSecurityInfo(handle.0, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, Some(&mut owner), None, None, None, Some(&mut sd)) }.ok()?;
+    let _sd = Descriptor(sd);
+    let trusted = unsafe { IsWellKnownSid(owner, WinLocalSystemSid) }.as_bool() || unsafe { IsWellKnownSid(owner, WinBuiltinAdministratorsSid) }.as_bool();
+    Ok(Some(trusted))
 }
 
 /// Token privileges are per process; one directory at a time.
@@ -383,6 +443,19 @@ mod tests {
             Err(_) => assert!(!owner_is_system(&dir)),
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tells_trusted_folders_from_anyone_elses() {
+        // Missing: None. Made by this (un-elevated) test: someone else's.
+        let dir = scratch("owner");
+        assert_eq!(owner_is_trusted(&dir).unwrap(), None);
+        std::fs::create_dir_all(&dir).unwrap();
+        let elevated = unsafe { windows::Win32::UI::Shell::IsUserAnAdmin() }.as_bool();
+        assert_eq!(owner_is_trusted(&dir).unwrap(), Some(elevated));
+        let _ = std::fs::remove_dir_all(&dir);
+        // ProgramData itself is SYSTEM's.
+        assert_eq!(owner_is_trusted(Path::new(r"C:\ProgramData")).unwrap(), Some(true));
     }
 
     #[test]
