@@ -290,6 +290,8 @@ pub async fn run(shutdown: Arc<Notify>) -> Result<()> {
     info!("Molehill service {APP_VERSION} starting");
     let run_dir = paths::service_dir().join("run");
     security::private_dir(&run_dir)?;
+    // Before the leftovers go: some of them say which DNS settings to undo.
+    crate::dns::sweep();
     // Leftovers from a crash may contain management passwords.
     if let Ok(entries) = std::fs::read_dir(&run_dir) {
         for e in entries.flatten() {

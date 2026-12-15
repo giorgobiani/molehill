@@ -5,6 +5,7 @@
 //! elevated terminal).
 
 mod components;
+mod dns;
 mod fortinet_sso;
 mod gp_sso;
 mod job;
