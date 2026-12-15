@@ -4,13 +4,20 @@
 //! libopenconnect (forms, certificate trust, browser SSO all become prompts in
 //! the app), then `openconnect.exe` runs the tunnel with the session cookie and
 //! the pinned server certificate.
+//!
+//! OpenConnect's script sets the address, the routes and the name servers.
+//! It ignores the split-DNS domains and the search domain a server sends, so
+//! Molehill wraps it ([`dns_script`]) to learn them and sets those itself.
 
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
+use molehill_core::dns::{DnsSettings, address_list, domain_list};
 use molehill_core::ipc::{Answer, Event, Prompt, TunnelState};
+use molehill_core::paths;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::mpsc::{self, UnboundedReceiver};
@@ -53,11 +60,82 @@ struct Session {
     prompt_seq: u64,
     pending: Option<(u64, Purpose)>,
     last_error: Option<String>,
+    /// The wrapper script and the file it writes, removed with the tunnel.
+    files: Vec<PathBuf>,
+    /// The script's last report that was acted on.
+    dns_seen: Option<String>,
+}
+
+/// A script for `openconnect --script`: notes what the server sent about DNS
+/// in `report`, then runs OpenConnect's own script as if it were called
+/// directly. It runs as LocalSystem, like that script, and both paths are
+/// Molehill's own, written as string literals.
+fn dns_script(report: &Path, upstream: &Path) -> String {
+    let literal = |p: &Path| serde_json::to_string(&p.display().to_string()).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        r#"// Written by Molehill for one connection; removed when it ends.
+var molehill = {{ report: {report}, script: {upstream} }};
+(function () {{
+    try {{
+        var env = WScript.CreateObject("WScript.Shell").Environment("Process");
+        var reason = env("reason");
+        if (reason != "connect" && reason != "reconnect")
+            return;
+        var fso = WScript.CreateObject("Scripting.FileSystemObject");
+        var names = ["INTERNAL_IP4_DNS", "INTERNAL_IP6_DNS", "CISCO_DEF_DOMAIN", "CISCO_SPLIT_DNS"];
+        var file = fso.CreateTextFile(molehill.report + ".tmp", true, true);
+        for (var i = 0; i < names.length; i++)
+            file.WriteLine(names[i] + "=" + env(names[i]));
+        file.Close();
+        if (fso.FileExists(molehill.report))
+            fso.DeleteFile(molehill.report);
+        fso.MoveFile(molehill.report + ".tmp", molehill.report);
+    }} catch (e) {{
+    }}
+}})();
+eval(WScript.CreateObject("Scripting.FileSystemObject").OpenTextFile(molehill.script, 1).ReadAll());
+"#,
+        report = literal(report),
+        upstream = literal(upstream),
+    )
+}
+
+/// The DNS settings in a report written by [`dns_script`] (UTF-16, one
+/// `NAME=value` per line).
+fn parse_dns_report(bytes: &[u8]) -> DnsSettings {
+    let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+    let text = String::from_utf16_lossy(&units);
+    let value = |name: &str| {
+        text.lines()
+            .filter_map(|l| l.trim_start_matches('\u{feff}').trim().split_once('='))
+            .find(|(n, _)| *n == name)
+            .map(|(_, v)| v.to_string())
+            .unwrap_or_default()
+    };
+    DnsSettings {
+        servers: address_list(&format!("{} {}", value("INTERNAL_IP4_DNS"), value("INTERNAL_IP6_DNS"))),
+        resolve_domains: domain_list(&value("CISCO_SPLIT_DNS")),
+        search_domains: domain_list(&value("CISCO_DEF_DOMAIN")),
+        dnssec: false,
+    }
 }
 
 pub async fn run(mgr: Arc<Manager>, id: String, name: String, spec: Spec, mut cmds: UnboundedReceiver<TunnelCmd>) {
-    let mut s = Session { mgr, id, name, state: TunnelState::Disconnected, local_ip: None, since: None, prompt_seq: 0, pending: None, last_error: None };
+    let mut s = Session {
+        mgr,
+        id,
+        name,
+        state: TunnelState::Disconnected,
+        local_ip: None,
+        since: None,
+        prompt_seq: 0,
+        pending: None,
+        last_error: None,
+        files: Vec::new(),
+        dns_seen: None,
+    };
     let result = s.run(spec, &mut cmds).await;
+    s.drop_dns().await;
     s.clear_prompt();
     s.local_ip = None;
     s.since = None;
@@ -115,6 +193,57 @@ impl Session {
     fn clear_prompt(&mut self) {
         if self.pending.take().is_some() {
             self.mgr.clear_prompt(&self.id);
+        }
+    }
+
+    /// Wraps OpenConnect's script so it reports the server's DNS settings.
+    /// Returns the script to run and where the report goes; on any trouble,
+    /// OpenConnect's own script and no report.
+    fn prepare_dns_script(&mut self, upstream: PathBuf) -> (PathBuf, Option<PathBuf>) {
+        let run_dir = paths::service_dir().join("run");
+        let (script, report) = (run_dir.join(format!("{}.js", self.id)), run_dir.join(format!("{}.net", self.id)));
+        let _ = std::fs::remove_file(&report);
+        match std::fs::write(&script, dns_script(&report, &upstream)) {
+            Ok(()) => {
+                self.files = vec![script.clone(), report.clone(), report.with_extension("net.tmp")];
+                (script, Some(report))
+            }
+            Err(e) => {
+                warn!("{}: could not write the DNS script, split DNS will not be set: {e}", self.name);
+                (upstream, None)
+            }
+        }
+    }
+
+    /// Sets the split-DNS domains and search domains from the script's
+    /// report, if it is new.
+    async fn apply_dns(&mut self, adapter: &str, report: &Path) {
+        let Ok(bytes) = std::fs::read(report) else { return };
+        let settings = parse_dns_report(&bytes);
+        let seen = format!("{settings:?}");
+        if self.dns_seen.as_deref() == Some(seen.as_str()) {
+            return;
+        }
+        self.dns_seen = Some(seen);
+        let (id, plan) = (self.id.clone(), crate::dns::Plan::openconnect(adapter, &settings));
+        let line = match tokio::task::spawn_blocking(move || crate::dns::apply(&id, &plan)).await {
+            Ok(Ok(Some(what))) => format!("Molehill set DNS: {what}"),
+            Ok(Ok(None)) => return,
+            Ok(Err(e)) => format!("Molehill could not set DNS: {e:#}"),
+            Err(e) => format!("Molehill could not set DNS: {e}"),
+        };
+        info!("{}: {line}", self.name);
+        self.mgr.emit(Event::Log { id: self.id.clone(), line });
+    }
+
+    /// Takes back what [`Self::apply_dns`] set, and removes the script.
+    async fn drop_dns(&mut self) {
+        if self.dns_seen.take().is_some() {
+            let id = self.id.clone();
+            let _ = tokio::task::spawn_blocking(move || crate::dns::remove(&id)).await;
+        }
+        for f in self.files.drain(..) {
+            let _ = std::fs::remove_file(f);
         }
     }
 
@@ -266,7 +395,8 @@ impl Session {
             Ok(Err(e)) => warn!("{}: {e:#}", self.name),
         }
         // Just the path: on Windows openconnect runs `cscript.exe /e:JScript "<script>"` itself.
-        let script = dir.join("vpnc-script-win.js").display().to_string();
+        let (script, dns_report) = self.prepare_dns_script(dir.join("vpnc-script-win.js"));
+        let script = script.display().to_string();
         let mut cmd = Command::new(dir.join("openconnect.exe"));
         for var in crate::security::ENGINE_ENV_REMOVE {
             cmd.env_remove(var);
@@ -316,6 +446,11 @@ impl Session {
                     let Some(line) = line else { lines_open = false; continue };
                     self.on_output(&line);
                     self.log(line);
+                    // The script has run by the time OpenConnect says it is
+                    // connected, and runs again when it reconnects.
+                    if self.state == TunnelState::Connected && let Some(report) = &dns_report {
+                        self.apply_dns(&ifname, report).await;
+                    }
                 }
                 _ = stats.tick(), if self.state == TunnelState::Connected => {
                     let alias = ifname.clone();
@@ -386,5 +521,79 @@ async fn stop_gracefully(pid: u32) {
     let child: std::io::Result<Child> = Command::new(exe).arg("oc-stop").arg(pid.to_string()).creation_flags(CREATE_NO_WINDOW).spawn();
     if let Ok(mut c) = child {
         let _ = tokio::time::timeout(Duration::from_secs(5), c.wait()).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs the wrapper the way OpenConnect does, with a stand-in for its script.
+    fn run_script(dir: &Path, reason: &str) -> std::process::ExitStatus {
+        std::process::Command::new(crate::security::system32("cscript.exe"))
+            .args(["//nologo", "/e:JScript"])
+            .arg(dir.join("wrapper.js"))
+            .env("reason", reason)
+            .env("INTERNAL_IP4_DNS", "10.1.0.10 10.1.0.11")
+            .env("CISCO_DEF_DOMAIN", "corp.example")
+            .env("CISCO_SPLIT_DNS", "corp.example,lab.example,bad/domain")
+            .env("MARKER", dir.join("ran.txt"))
+            .status()
+            .unwrap()
+    }
+
+    #[test]
+    fn wrapper_reports_dns_and_runs_the_real_script() {
+        // A quote and a space in the path: both must survive as JS literals.
+        let dir = std::env::temp_dir().join(format!("molehill oc'{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (report, upstream) = (dir.join("t.net"), dir.join("upstream.js"));
+        // Uses what OpenConnect's script uses: globals, hoisting, WScript.Quit.
+        std::fs::write(
+            &upstream,
+            "var ws = WScript.CreateObject(\"WScript.Shell\");\nvar env = ws.Environment(\"Process\");\nmark(env(\"reason\"));\n\
+             function mark(r) { var f = WScript.CreateObject(\"Scripting.FileSystemObject\").OpenTextFile(env(\"MARKER\"), 8, true); f.WriteLine(r); f.Close(); }\n\
+             WScript.Quit(env(\"reason\") == \"connect\" ? 0 : 3);\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("wrapper.js"), dns_script(&report, &upstream)).unwrap();
+
+        // Nothing is known before the tunnel is configured.
+        assert_eq!(run_script(&dir, "pre-init").code(), Some(3));
+        assert!(!report.exists());
+        assert_eq!(run_script(&dir, "connect").code(), Some(0));
+        let dns = parse_dns_report(&std::fs::read(&report).unwrap());
+        assert_eq!(dns.servers, address_list("10.1.0.10 10.1.0.11"));
+        assert_eq!(dns.search_domains, vec!["corp.example"]);
+        // What isn't a domain is left out.
+        assert_eq!(dns.resolve_domains, vec!["corp.example", "lab.example"]);
+        // The real script ran both times, with its own exit code.
+        assert_eq!(std::fs::read_to_string(dir.join("ran.txt")).unwrap().lines().collect::<Vec<_>>(), vec!["pre-init", "connect"]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// OpenConnect's own script has to survive being run through the wrapper.
+    #[test]
+    fn the_installed_script_runs_through_the_wrapper() {
+        let Some(oc) = paths::openconnect_dir() else { return };
+        let dir = std::env::temp_dir().join(format!("molehill-oc-real-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("wrapper.js"), dns_script(&dir.join("t.net"), &oc.join("vpnc-script-win.js"))).unwrap();
+        // `pre-init` is the one reason that script does nothing for.
+        let out = std::process::Command::new(crate::security::system32("cscript.exe"))
+            .args(["//nologo", "/e:JScript"])
+            .arg(dir.join("wrapper.js"))
+            .env("reason", "pre-init")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_empty_report_asks_for_nothing() {
+        assert_eq!(parse_dns_report(b""), DnsSettings::default());
+        let text: Vec<u8> = "\u{feff}INTERNAL_IP4_DNS=\r\nCISCO_SPLIT_DNS=\r\n".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(parse_dns_report(&text), DnsSettings::default());
     }
 }

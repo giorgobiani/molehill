@@ -60,6 +60,9 @@ flat and square, nothing in the way.
 - **Untrusted certificates, handled.** If Windows doesn't trust the server's
   certificate, Molehill shows its fingerprint and asks once; after that the
   connection is pinned to exactly that certificate.
+- **The server's DNS, applied.** Name servers, split-DNS domains (only the
+  company's names go to the company's servers) and search domains a server
+  sends are set up for the tunnel and taken back when it closes.
 - **Client certificates.** For servers that want a certificate from your
   Windows store along with the password, pick it in the connection's editor;
   Molehill signs in as you, so Windows lets it use your certificate.

@@ -1,5 +1,6 @@
 //! Shared building blocks for the Molehill app and its service.
 
+pub mod dns;
 pub mod ipc;
 pub mod ocauth;
 pub mod ovpn;

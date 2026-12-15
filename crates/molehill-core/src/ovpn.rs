@@ -130,7 +130,7 @@ fn setenv_problem(args: &[String]) -> Option<String> {
     None
 }
 
-fn tokens(line: &str) -> Vec<String> {
+pub(crate) fn tokens(line: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quote = None;
@@ -396,6 +396,17 @@ pub fn sanitize(text: &str) -> Result<String, Vec<String>> {
         Ok(_) => Err(problems),
         Err(e) => Err(vec![e.to_string()]),
     }
+}
+
+/// Every directive of a config as (lower-case name, arguments), in order.
+/// Inline blocks are skipped, the lines of `<connection>` blocks included.
+pub fn directives(text: &str) -> Vec<(String, Vec<String>)> {
+    let mut out = Vec::new();
+    let _ = rewrite(text, |name, args| {
+        out.push((name.to_string(), args.to_vec()));
+        Ok(None)
+    });
+    out
 }
 
 /// `host:port` of every `remote` line, for display.

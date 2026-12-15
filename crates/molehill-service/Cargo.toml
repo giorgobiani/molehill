@@ -19,3 +19,4 @@ ureq = "3"
 windows-service = "0.8"
 libloading = "0.9"
 serde = { workspace = true }
+windows-registry = "0.101.0"

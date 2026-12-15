@@ -4,6 +4,11 @@
 //! files: username/password, static challenge (SCRV1), dynamic challenge
 //! (CRV1), private key passphrase, and the SSO flows (WEB_AUTH / OPEN_URL /
 //! CR_TEXT) that OpenVPN Access Server, CloudConnexa and others use.
+//!
+//! OpenVPN sets addresses and routes itself (the service runs it as
+//! LocalSystem), but since 2.7 it leaves `dns server …` options to its own
+//! interactive service. Molehill is not that service, so it applies them
+//! here: see [`Session::apply_dns`].
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -92,7 +97,89 @@ struct Session {
     retry_reason: Option<String>,
     /// Set when Molehill stopped the tunnel for not connecting in time.
     gave_up: Option<String>,
+    /// The profile as OpenVPN runs it, for its own `dns` lines.
+    config: String,
+    dns: DnsWatch,
+    dns_applied: bool,
 }
+
+/// Follows OpenVPN's log and tunnel reports to know when DNS is Molehill's
+/// to set, with what, and on which adapter.
+#[derive(Default)]
+struct DnsWatch {
+    /// The options of the last PUSH_REPLY, and whether more of it is coming.
+    pushed: Vec<String>,
+    pushed_more: bool,
+    /// OpenVPN asked its interactive service to set DNS and found none.
+    wanted: bool,
+    /// An `>UPDOWN:` report being read: true for UP.
+    report: Option<bool>,
+    /// The tunnel adapter, from the last UP report. It stays the same when
+    /// OpenVPN keeps the adapter across a reconnect (`persist-tun`), which
+    /// it does without another report.
+    adapter: Option<Adapter>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Adapter {
+    name: String,
+    index: Option<u32>,
+}
+
+impl DnsWatch {
+    fn log(&mut self, message: &str) {
+        if let Some((options, more)) = molehill_core::dns::pushed_options(message) {
+            // A reply too long for one message comes in several.
+            if !self.pushed_more {
+                self.pushed.clear();
+            }
+            self.pushed.extend(options);
+            self.pushed_more = more;
+        } else if message.contains(DNS_NOT_SET) {
+            self.wanted = true;
+        }
+    }
+
+    /// `>UPDOWN:UP` or `DOWN`, then `ENV,name=value` lines, then `ENV,END`.
+    /// True when the adapter is closing and its DNS has to go.
+    fn updown(&mut self, rest: &str) -> bool {
+        let Some(env) = rest.strip_prefix("ENV,") else {
+            self.report = Some(rest == "UP");
+            if rest == "UP" {
+                self.adapter = Some(Adapter::default());
+            }
+            return false;
+        };
+        if env == "END" {
+            if self.report.take() == Some(false) {
+                // OpenVPN logged the same line while taking DNS down.
+                self.wanted = false;
+                self.adapter = None;
+                return true;
+            }
+        } else if self.report == Some(true)
+            && let Some(adapter) = self.adapter.as_mut()
+        {
+            if let Some(name) = env.strip_prefix("dev=") {
+                adapter.name = name.to_string();
+            } else if let Some(index) = env.strip_prefix("dev_idx=") {
+                adapter.index = index.parse().ok();
+            }
+        }
+        false
+    }
+
+    /// The tunnel is up: where to set DNS, if that is Molehill's to do.
+    fn connected(&mut self) -> Option<Option<Adapter>> {
+        std::mem::take(&mut self.wanted).then(|| self.adapter.clone().filter(|a| !a.name.is_empty() || a.index.is_some()))
+    }
+}
+
+/// What OpenVPN logs when it has DNS settings for its interactive service and
+/// no service to give them to; then, and only then, they are Molehill's job.
+/// (With a TAP adapter in DHCP mode, or `dhcp-option DNS`, OpenVPN sets DNS
+/// itself and never logs this.)
+const DNS_NOT_SET: &str = "DNS: could not talk to service";
 
 pub async fn run(
     mgr: Arc<Manager>,
@@ -126,8 +213,12 @@ pub async fn run(
         give_up_at: None,
         retry_reason: None,
         gave_up: None,
+        config: String::new(),
+        dns: DnsWatch::default(),
+        dns_applied: false,
     };
     let result = s.run(config, &mut cmds).await;
+    s.drop_dns().await;
     s.clear_prompt();
     for f in &s.files {
         let _ = std::fs::remove_file(f);
@@ -212,6 +303,7 @@ impl Session {
         let pw_path = run_dir.join(format!("{}.pw", self.id));
         let mgmt_password = uuid::Uuid::new_v4().simple().to_string();
         std::fs::write(&cfg_path, &config).context("writing config")?;
+        self.config = config.clone();
         std::fs::write(&pw_path, &mgmt_password).context("writing management password")?;
         self.files = vec![cfg_path.clone(), pw_path.clone()];
 
@@ -229,6 +321,8 @@ impl Session {
             .args(["--management", "127.0.0.1", &port.to_string()])
             .arg(&pw_path)
             .args(["--management-hold", "--management-query-passwords", "--auth-retry", "interact"])
+            // Reports the adapter once the tunnel is up, and when it goes down.
+            .arg("--management-up-down")
             .args(["--script-security", "1", "--verb", "3", "--suppress-timestamps"])
             .args(["--setenv", "IV_GUI_VER", &format!("Molehill_{APP_VERSION}")])
             .args(["--setenv", "IV_SSO", "openurl,webauth,crtext"])
@@ -293,6 +387,9 @@ impl Session {
         self.writer = Some(write);
         let mut lines = BufReader::new(read).lines();
         self.send("state on").await;
+        // The log comes over this connection too, in step with the state
+        // changes: the pushed options must be known before the tunnel is up.
+        self.send("log on").await;
         self.send("bytecount 2").await;
         self.send("hold release").await;
         self.give_up_at = Some(Instant::now() + RETRY_BUDGET);
@@ -368,6 +465,17 @@ impl Session {
     async fn handle_line(&mut self, line: &str) {
         if let Some(rest) = line.strip_prefix(">STATE:") {
             self.on_state(rest);
+            match self.state {
+                // The VPN's name servers are out of reach until it is back,
+                // and the server's own name may have to be looked up first.
+                TunnelState::Reconnecting => self.drop_dns().await,
+                TunnelState::Connected if !self.dns_applied => {
+                    if let Some(adapter) = self.dns.connected() {
+                        self.apply_dns(adapter).await;
+                    }
+                }
+                _ => {}
+            }
         } else if let Some(rest) = line.strip_prefix(">PASSWORD:") {
             self.on_password(rest).await;
         } else if let Some(rest) = line.strip_prefix(">INFOMSG:") {
@@ -376,12 +484,50 @@ impl Session {
             let mut it = rest.split(',').map(|n| n.trim().parse::<u64>().unwrap_or(0));
             let (bytes_in, bytes_out) = (it.next().unwrap_or(0), it.next().unwrap_or(0));
             self.mgr.emit(Event::Stats { id: self.id.clone(), bytes_in, bytes_out });
+        } else if let Some(rest) = line.strip_prefix(">LOG:") {
+            // <time>,<flags>,<message>
+            self.dns.log(rest.splitn(3, ',').nth(2).unwrap_or(""));
+        } else if let Some(rest) = line.strip_prefix(">UPDOWN:") {
+            if self.dns.updown(rest) {
+                self.drop_dns().await;
+            }
         } else if line.starts_with(">HOLD:") {
             self.send("hold release").await;
         } else if let Some(rest) = line.strip_prefix(">FATAL:") {
             self.fatal = Some(rest.to_string());
         } else if line.starts_with("ERROR:") {
             warn!("{}: management: {line}", self.name);
+        }
+    }
+
+    /// Sets the DNS servers, split-DNS domains and search domains the server
+    /// (or the profile) asked for.
+    async fn apply_dns(&mut self, adapter: Option<Adapter>) {
+        let Some(settings) = molehill_core::dns::openvpn(&self.config, &self.dns.pushed) else { return };
+        let line = match adapter {
+            Some(adapter) => {
+                let mut plan = crate::dns::Plan::openvpn(&adapter.name, &settings);
+                plan.index = adapter.index;
+                let id = self.id.clone();
+                self.dns_applied = true;
+                match tokio::task::spawn_blocking(move || crate::dns::apply(&id, &plan)).await {
+                    Ok(Ok(Some(what))) => format!("Molehill set DNS: {what}"),
+                    Ok(Ok(None)) => return,
+                    Ok(Err(e)) => format!("Molehill could not set DNS: {e:#}"),
+                    Err(e) => format!("Molehill could not set DNS: {e}"),
+                }
+            }
+            None => "Molehill could not set DNS: OpenVPN did not name its adapter".to_string(),
+        };
+        info!("{}: {line}", self.name);
+        self.mgr.emit(Event::Log { id: self.id.clone(), line });
+    }
+
+    /// Takes back what [`Self::apply_dns`] set.
+    async fn drop_dns(&mut self) {
+        if std::mem::take(&mut self.dns_applied) {
+            let id = self.id.clone();
+            let _ = tokio::task::spawn_blocking(move || crate::dns::remove(&id)).await;
         }
     }
 
@@ -620,5 +766,75 @@ fn ensure_adapter(config: &str, active_tunnels: usize) {
             .args(["create", "--hwid", hwid, "--name", &name])
             .creation_flags(CREATE_NO_WINDOW)
             .status();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PUSH: &str = "PUSH: Received control message: 'PUSH_REPLY,route-gateway 10.8.0.1,dns server 10 address 10.20.0.5,dns server 10 resolve-domains vpn.example.com,ifconfig 10.8.0.2 255.255.255.128'";
+    const NO_SERVICE: &str = "DNS: could not talk to service: The handle is invalid.   [6]";
+
+    fn up(w: &mut DnsWatch) {
+        for line in ["UP", "ENV,dev_idx=6", "ENV,dev=OpenVPN Data Channel Offload", "ENV,tun_mtu=1420", "ENV,END"] {
+            assert!(!w.updown(line));
+        }
+    }
+
+    fn adapter() -> Option<Adapter> {
+        Some(Adapter { name: "OpenVPN Data Channel Offload".into(), index: Some(6) })
+    }
+
+    #[test]
+    fn dns_is_set_once_the_tunnel_is_up() {
+        let mut w = DnsWatch::default();
+        w.log("MANAGEMENT: CMD 'hold release'");
+        w.log(PUSH);
+        w.log(NO_SERVICE);
+        up(&mut w);
+        assert_eq!(w.connected(), Some(adapter()));
+        assert_eq!(molehill_core::dns::openvpn("client\n", &w.pushed).unwrap().resolve_domains, vec!["vpn.example.com"]);
+        // Only once per connection.
+        assert_eq!(w.connected(), None);
+
+        // Closing: OpenVPN logs the same line, then reports the adapter going.
+        w.log(NO_SERVICE);
+        assert!(!w.updown("DOWN"));
+        assert!(!w.updown("ENV,dev=OpenVPN Data Channel Offload"));
+        assert!(w.updown("ENV,END"));
+        assert_eq!(w.connected(), None);
+    }
+
+    #[test]
+    fn dns_comes_back_after_a_reconnect_that_keeps_the_adapter() {
+        let mut w = DnsWatch::default();
+        w.log(PUSH);
+        w.log(NO_SERVICE);
+        up(&mut w);
+        assert_eq!(w.connected(), Some(adapter()));
+        // persist-tun: DNS goes down and up again with no report at all.
+        w.log(NO_SERVICE);
+        w.log(PUSH);
+        w.log(NO_SERVICE);
+        assert_eq!(w.connected(), Some(adapter()));
+    }
+
+    #[test]
+    fn nothing_to_do_when_openvpn_set_dns_itself() {
+        let mut w = DnsWatch::default();
+        w.log(PUSH);
+        up(&mut w);
+        assert_eq!(w.connected(), None);
+    }
+
+    #[test]
+    fn a_long_reply_arrives_in_pieces_and_a_new_one_starts_over() {
+        let mut w = DnsWatch::default();
+        w.log("PUSH: Received control message: 'PUSH_REPLY,dns server 0 address 10.0.0.1,push-continuation 2'");
+        w.log("PUSH: Received control message: 'PUSH_REPLY,dns search-domains corp.example,push-continuation 1'");
+        assert_eq!(w.pushed, vec!["dns server 0 address 10.0.0.1", "dns search-domains corp.example"]);
+        w.log("PUSH: Received control message: 'PUSH_REPLY,ping 10'");
+        assert_eq!(w.pushed, vec!["ping 10"]);
     }
 }
