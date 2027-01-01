@@ -15,9 +15,9 @@ open = "5"
 raw-window-handle = "0.6"
 rfd = "0.18"
 slint = { version = "1.18", features = ["raw-window-handle-06", "renderer-software", "unstable-winit-030"] }
-tray-icon = "0.28"
+tray-icon = "0.29"
 png = "0.18"
-tauri-winrt-notification = "0.8"
+tauri-winrt-notification = "0.9"
 
 
 [build-dependencies]
